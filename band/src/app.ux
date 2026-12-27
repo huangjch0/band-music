@@ -1,0 +1,29 @@
+<script>
+// app.ux — background entry point.
+//
+// Per the official background-running guidance, the background feature
+// (system.audio, declared in manifest config.background.features) and the
+// interconnect listener are initialised here rather than in a page, so
+// playback and phone transfers survive page switches/destruction as long
+// as the app is kept alive in the background by active audio playback.
+// Both init() calls are idempotent; the page re-calls them on
+// onInit/onShow to re-bind handlers to the live module instance.
+import * as player from './utils/player.js'
+import * as transfer from './utils/transfer.js'
+import { ensureDir, loadIndex } from './utils/library.js'
+
+export default {
+  onCreate() {
+    player.init()
+    transfer.init()
+    ensureDir(function () {
+      loadIndex(function (err, songs) {
+        player.setSongs(songs)
+      })
+    })
+  },
+  onDestroy() {
+    // Do not stop audio here: background playback is the point.
+  }
+}
+</script>

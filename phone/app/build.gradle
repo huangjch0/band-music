@@ -1,0 +1,87 @@
+apply plugin: 'com.android.application'
+
+// Signing material lives OUTSIDE the source tree (../.. = projects/band-music,
+// ../../.. = projects/). The password is read from a local file at build time
+// and must never be committed into source or documentation.
+def keystoreFile = file('../../../band-music.keystore')
+def keystorePasswordFile = file('../../../band-music.keystore.password')
+def keystorePassword = keystorePasswordFile.exists() ? keystorePasswordFile.text.trim() : ''
+
+android {
+    namespace 'com.firefly.bandmusic'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'com.firefly.bandmusic'
+        minSdk 26
+        targetSdk 36
+        versionCode 1
+        versionName '0.1.0'
+    }
+
+    signingConfigs {
+        release {
+            storeFile keystoreFile
+            storePassword keystorePassword
+            keyAlias 'bandmusic'
+            keyPassword keystorePassword
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig signingConfigs.release
+            minifyEnabled false
+            shrinkResources false
+            debuggable false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// Compile in-process: no forked javac worker daemon (also keeps the build
+// working in sandboxes where localhost TCP between processes is blocked).
+tasks.withType(JavaCompile).configureEach {
+    options.fork = false
+    options.incremental = false
+}
+
+// AGP still runs javac in a worker daemon process. In sandboxes where
+// localhost TCP is blocked that daemon can never connect, so optionally
+// (BANDMUSIC_INPROCESS_JAVAC=1) replace the compile action with an
+// in-process javax.tools compile of the same sources/classpath/output.
+if (System.getenv('BANDMUSIC_INPROCESS_JAVAC')) {
+    tasks.withType(JavaCompile).configureEach { task ->
+        task.actions = []
+        task.doLast {
+            def compiler = javax.tools.ToolProvider.getSystemJavaCompiler()
+            def fm = compiler.getStandardFileManager(
+                    null, null, java.nio.charset.StandardCharsets.UTF_8)
+            def dest = task.destinationDirectory.get().asFile
+            dest.mkdirs()
+            def cpFiles = new LinkedHashSet()
+            cpFiles.addAll(task.classpath.files)
+            if (task.options.bootstrapClasspath != null) {
+                cpFiles.addAll(task.options.bootstrapClasspath.files)
+            }
+            def opts = ['-encoding', 'UTF-8', '-source', '17', '-target', '17',
+                        '-cp', cpFiles.join(File.pathSeparator),
+                        '-d', dest.absolutePath]
+            def units = fm.getJavaFileObjectsFromFiles(task.source.files)
+            def ok = compiler.getTask(null, fm, null, opts, null, units).call()
+            fm.close()
+            if (!ok) throw new GradleException('in-process javac failed')
+        }
+    }
+}
+
+dependencies {
+    // Official Xiaomi Wear third-party SDK (public download from the Vela
+    // interconnect doc appendix demo zip). The .aar is not committed to git
+    // (redistribution licence unclear); see app/libs/README.md.
+    implementation files('libs/xms-wearable-lib_1.4_release.aar')
+}

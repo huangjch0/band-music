@@ -1,0 +1,18 @@
+# signing secrets
+*.keystore
+*.jks
+*.p12
+*.password
+band/sign/
+# build outputs
+band/node_modules/
+band/build/
+band/dist/
+phone/app/build/
+phone/build/
+phone/.gradle/
+release/
+*.rpk
+*.apk
+# Xiaomi Wear SDK binary (licence unclear; download per phone/app/libs/README.md)
+phone/app/libs/*.aar

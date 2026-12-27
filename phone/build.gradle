@@ -1,0 +1,31 @@
+buildscript {
+    repositories {
+        // Optional pre-seeded local Maven repo (offline / restricted-network
+        // builds): set BANDMUSIC_LOCAL_MAVEN to its path. Normal builds just
+        // use google() + mavenCentral() below.
+        def localMaven = System.getenv('BANDMUSIC_LOCAL_MAVEN')
+        if (localMaven) {
+            maven { url = uri(localMaven) }
+        }
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.11.0'
+    }
+}
+
+allprojects {
+    repositories {
+        def localMaven = System.getenv('BANDMUSIC_LOCAL_MAVEN')
+        if (localMaven) {
+            maven { url = uri(localMaven) }
+        }
+        google()
+        mavenCentral()
+    }
+}
+
+tasks.register('clean', Delete) {
+    delete rootProject.layout.buildDirectory
+}

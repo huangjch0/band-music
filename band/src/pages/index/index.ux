@@ -1,0 +1,623 @@
+<template>
+  <div class="page">
+    <!-- Receiving banner (visible in both views) -->
+    <div class="recv-banner" if="{{receivingActive}}">
+      <text class="recv-title">正在接收：{{receivingTitle}}</text>
+      <div class="bar-track">
+        <div class="bar-fill recv-fill" style="width: {{receivingWidth}}px"></div>
+      </div>
+      <text class="recv-percent">{{receivingPercent}}%</text>
+    </div>
+
+    <!-- ===== Song list view ===== -->
+    <div class="list-view" if="{{showListView}}">
+      <text class="app-title">本地音乐</text>
+      <text class="app-subtitle">{{countText}} · {{totalText}} · {{connectedText}}</text>
+      <text class="hint">播放前请在手环系统设置中连接蓝牙耳机</text>
+
+      <div class="empty" if="{{showEmpty}}">
+        <text class="empty-title">暂无歌曲</text>
+        <text class="empty-text">请打开手机上的 BandMusic 应用，把歌曲传输到手环</text>
+      </div>
+
+      <list class="song-list" if="{{showSongs}}">
+        <list-item type="song" class="song-item" for="{{songs}}" onclick="onSongTap($idx)" onlongpress="onSongLongPress($idx)">
+          <div class="song-main">
+            <text class="song-title">{{ $item.mark }}{{ $item.title }}</text>
+            <text class="song-subtitle">{{ $item.subtitle }}</text>
+          </div>
+          <text class="delete-btn" onclick="onDeleteTap($idx)">删</text>
+        </list-item>
+      </list>
+
+      <div class="mini-player" if="{{hasCurrent}}" onclick="openPlayer">
+        <div class="mini-main">
+          <text class="mini-title">{{currentTitle}}</text>
+          <text class="mini-subtitle">{{currentArtist}} · {{timeText}}</text>
+        </div>
+        <text class="mini-btn" onclick="onToggle">{{playLabel}}</text>
+      </div>
+    </div>
+
+    <!-- ===== Player view ===== -->
+    <div class="player-view" if="{{showPlayerView}}">
+      <text class="back-btn" onclick="backToList">‹ 歌单</text>
+      <text class="now-title">{{currentTitle}}</text>
+      <text class="now-artist">{{currentArtist}}</text>
+      <text class="now-album">{{currentAlbum}}</text>
+
+      <div class="bar-track player-track">
+        <div class="bar-fill" style="width: {{progressWidth}}px"></div>
+      </div>
+      <text class="time-text">{{timeText}}</text>
+
+      <div class="controls">
+        <text class="ctrl-btn" onclick="onPrev">上一首</text>
+        <text class="ctrl-btn play-btn" onclick="onToggle">{{playLabel}}</text>
+        <text class="ctrl-btn" onclick="onNext">下一首</text>
+      </div>
+      <div class="controls">
+        <text class="ctrl-btn small-btn" onclick="onSeekBack">-15秒</text>
+        <text class="ctrl-btn small-btn mode-btn" onclick="onCycleMode">{{modeLabel}}</text>
+        <text class="ctrl-btn small-btn" onclick="onSeekForward">+15秒</text>
+      </div>
+      <div class="controls">
+        <text class="ctrl-btn small-btn" onclick="onVolumeDown">音量-</text>
+        <text class="volume-text">{{volumeText}}</text>
+        <text class="ctrl-btn small-btn" onclick="onVolumeUp">音量+</text>
+      </div>
+      <text class="hint player-hint">耳机按键可控制播放/暂停；未连接时请先在手环系统设置中配对蓝牙耳机</text>
+    </div>
+
+    <!-- ===== Delete confirmation overlay ===== -->
+    <div class="confirm-mask" if="{{confirmVisible}}">
+      <div class="confirm-panel">
+        <text class="confirm-title">删除歌曲？</text>
+        <text class="confirm-text">{{confirmTitle}}</text>
+        <div class="confirm-row">
+          <text class="confirm-btn" onclick="cancelDelete">取消</text>
+          <text class="confirm-btn confirm-danger" onclick="confirmDelete">删除</text>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script>
+import prompt from '@system.prompt'
+import * as player from '../../utils/player.js'
+import * as transfer from '../../utils/transfer.js'
+import { loadIndex, deleteSong, usedBytes, formatBytes, formatTime } from '../../utils/library.js'
+
+var unsubPlayer = null
+var unsubTransfer = null
+var suppressPlayUntil = 0
+var lastToastError = ''
+var lastReceivingPercent = -1
+
+export default {
+  private: {
+    view: 'list',
+    showListView: true,
+    showPlayerView: false,
+    songs: [],
+    showSongs: false,
+    showEmpty: true,
+    countText: '0 首',
+    totalText: '0 B',
+    connectedText: '手机未连接',
+    hasCurrent: false,
+    currentTitle: '',
+    currentArtist: '',
+    currentAlbum: '',
+    playing: false,
+    playLabel: '播放',
+    timeText: '0:00 / 0:00',
+    progressWidth: 0,
+    modeLabel: '列表循环',
+    volumeText: '70%',
+    receivingActive: false,
+    receivingTitle: '',
+    receivingPercent: 0,
+    receivingWidth: 0,
+    confirmVisible: false,
+    confirmTitle: '',
+    confirmIndex: -1
+  },
+
+  onInit() {
+    var self = this
+    player.init()
+    transfer.init()
+    if (unsubPlayer) unsubPlayer()
+    if (unsubTransfer) unsubTransfer()
+    unsubPlayer = player.subscribe(function (kind) { self.syncPlayer(kind) })
+    unsubTransfer = transfer.subscribe(function (kind) { self.syncTransfer(kind) })
+    this.syncPlayer('songs')
+    this.syncTransfer('connection')
+    this.refreshLibrary()
+  },
+
+  onShow() {
+    // Re-bind audio/interconnect handlers to this live instance and pick
+    // up any library changes that happened while in the background.
+    player.init()
+    transfer.init()
+    player.syncFromSystem()
+    this.syncTransfer('receiving')
+    this.refreshLibrary()
+  },
+
+  onDestroy() {
+    if (unsubPlayer) { unsubPlayer(); unsubPlayer = null }
+    if (unsubTransfer) { unsubTransfer(); unsubTransfer = null }
+    // Audio keeps playing in the background (manifest background feature).
+  },
+
+  refreshLibrary() {
+    var self = this
+    loadIndex(function (err, songs) {
+      player.setSongs(songs)
+      self.syncPlayer('songs')
+    })
+  },
+
+  updateViewFlags() {
+    this.showListView = this.view === 'list'
+    this.showPlayerView = this.view === 'player'
+  },
+
+  buildDisplaySongs() {
+    var state = player.getState()
+    var display = []
+    for (var i = 0; i < state.songs.length; i++) {
+      var s = state.songs[i]
+      var subtitleParts = []
+      if (s.artist) subtitleParts.push(s.artist)
+      if (s.album) subtitleParts.push(s.album)
+      subtitleParts.push(formatBytes(s.size))
+      if (s.durationMs) subtitleParts.push(formatTime(s.durationMs / 1000))
+      display.push({
+        id: s.id,
+        title: s.title,
+        subtitle: subtitleParts.join(' · '),
+        mark: s.id === state.currentId ? (state.playing ? '▶ ' : '❚❚ ') : ''
+      })
+    }
+    this.songs = display
+    this.showSongs = display.length > 0
+    this.showEmpty = display.length === 0
+    this.countText = display.length + ' 首'
+    this.totalText = '占用 ' + formatBytes(usedBytes(state.songs))
+  },
+
+  syncPlayer(kind) {
+    var state = player.getState()
+    var song = player.currentSong()
+    this.hasCurrent = !!song
+    this.currentTitle = song ? song.title : '未选择歌曲'
+    this.currentArtist = song ? (song.artist || '未知歌手') : ''
+    this.currentAlbum = song ? (song.album || '') : ''
+    this.playing = state.playing
+    this.playLabel = state.playing ? '暂停' : '播放'
+    this.modeLabel = player.MODE_LABELS[state.mode] || state.mode
+    this.volumeText = Math.round(state.volume * 100) + '%'
+    var duration = state.duration || (song && song.durationMs ? song.durationMs / 1000 : 0)
+    this.timeText = formatTime(state.currentTime) + ' / ' + formatTime(duration)
+    var ratio = duration > 0 ? state.currentTime / duration : 0
+    if (ratio < 0) ratio = 0
+    if (ratio > 1) ratio = 1
+    this.progressWidth = Math.round(ratio * 288)
+    if (kind !== 'progress') this.buildDisplaySongs()
+    if (kind === 'error' && state.lastError && state.lastError !== lastToastError) {
+      lastToastError = state.lastError
+      prompt.showToast({ message: state.lastError, duration: 2500 })
+    }
+  },
+
+  syncTransfer(kind) {
+    var state = transfer.getState()
+    this.connectedText = state.connected ? '手机已连接' : '手机未连接'
+    if (state.receiving) {
+      this.receivingActive = true
+      this.receivingTitle = state.receiving.title
+      // Only touch the UI when the integer percent actually changes;
+      // chunks arrive far more often than that.
+      if (state.receiving.percent !== lastReceivingPercent) {
+        lastReceivingPercent = state.receiving.percent
+        this.receivingPercent = state.receiving.percent
+        this.receivingWidth = Math.round(state.receiving.percent * 288 / 100)
+      }
+    } else {
+      this.receivingActive = false
+      lastReceivingPercent = -1
+    }
+    if (kind === 'library') this.refreshLibrary()
+    if (kind === 'error' && state.lastError && state.lastError !== lastToastError) {
+      lastToastError = state.lastError
+      prompt.showToast({ message: state.lastError, duration: 2500 })
+    }
+  },
+
+  onSongTap(index) {
+    if (Date.now() < suppressPlayUntil) return
+    player.playAt(index)
+    this.view = 'player'
+    this.updateViewFlags()
+    this.syncPlayer('state')
+  },
+
+  onSongLongPress(index) {
+    this.askDelete(index)
+  },
+
+  onDeleteTap(index) {
+    // The tap may bubble to the list-item; suppress the play action.
+    suppressPlayUntil = Date.now() + 600
+    this.askDelete(index)
+  },
+
+  askDelete(index) {
+    if (index < 0 || index >= this.songs.length) return
+    this.confirmIndex = index
+    this.confirmTitle = this.songs[index].title
+    this.confirmVisible = true
+  },
+
+  cancelDelete() {
+    this.confirmVisible = false
+    this.confirmIndex = -1
+  },
+
+  confirmDelete() {
+    var self = this
+    var index = this.confirmIndex
+    this.confirmVisible = false
+    this.confirmIndex = -1
+    if (index < 0 || index >= this.songs.length) return
+    var id = this.songs[index].id
+    player.stopIfPlaying(id)
+    deleteSong(id, function (err, songs) {
+      player.setSongs(songs)
+      self.syncPlayer('songs')
+      prompt.showToast({ message: err ? '删除失败' : '已删除', duration: 1500 })
+    })
+  },
+
+  openPlayer() {
+    if (Date.now() < suppressPlayUntil) return
+    this.view = 'player'
+    this.updateViewFlags()
+    this.syncPlayer('state')
+  },
+
+  backToList() {
+    this.view = 'list'
+    this.updateViewFlags()
+    this.refreshLibrary()
+  },
+
+  onToggle() {
+    suppressPlayUntil = Date.now() + 600
+    player.toggle()
+    this.syncPlayer('state')
+  },
+
+  onNext() { player.next(); this.syncPlayer('state') },
+  onPrev() { player.prev(); this.syncPlayer('state') },
+  onCycleMode() { player.cycleMode(); this.syncPlayer('state') },
+  onVolumeUp() { player.volumeUp(); this.syncPlayer('state') },
+  onVolumeDown() { player.volumeDown(); this.syncPlayer('state') },
+  onSeekBack() { player.seekBy(-15); this.syncPlayer('progress') },
+  onSeekForward() { player.seekBy(15); this.syncPlayer('progress') }
+}
+</script>
+
+<style>
+.page {
+  width: 336px;
+  height: 480px;
+  flex-direction: column;
+  background-color: #000000;
+  padding: 14px 16px;
+}
+
+.recv-banner {
+  flex-direction: column;
+  background-color: #14202e;
+  border-radius: 16px;
+  padding: 10px 14px;
+  margin-bottom: 10px;
+}
+.recv-title {
+  font-size: 22px;
+  color: #ffffff;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+.recv-percent {
+  font-size: 20px;
+  color: #7fd4ff;
+  text-align: right;
+}
+
+.bar-track {
+  width: 288px;
+  height: 8px;
+  background-color: #2a2f38;
+  border-radius: 4px;
+  margin-top: 8px;
+  margin-bottom: 4px;
+}
+.bar-fill {
+  height: 8px;
+  background-color: #35c759;
+  border-radius: 4px;
+}
+.recv-fill {
+  background-color: #0a84ff;
+}
+.player-track {
+  margin-top: 22px;
+}
+
+.list-view {
+  flex: 1;
+  flex-direction: column;
+}
+.app-title {
+  font-size: 34px;
+  font-weight: bold;
+  color: #ffffff;
+}
+.app-subtitle {
+  font-size: 20px;
+  color: #9aa3af;
+  margin-top: 4px;
+}
+.hint {
+  font-size: 18px;
+  color: #6b7280;
+  margin-top: 6px;
+  margin-bottom: 10px;
+}
+
+.empty {
+  flex: 1;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  padding: 0 20px;
+}
+.empty-title {
+  font-size: 30px;
+  color: #ffffff;
+  text-align: center;
+}
+.empty-text {
+  font-size: 22px;
+  color: #9aa3af;
+  text-align: center;
+  margin-top: 14px;
+}
+
+.song-list {
+  flex: 1;
+}
+.song-item {
+  flex-direction: row;
+  align-items: center;
+  height: 88px;
+  background-color: #14181f;
+  border-radius: 18px;
+  padding: 10px 14px;
+  margin-bottom: 10px;
+}
+.song-main {
+  flex: 1;
+  flex-direction: column;
+}
+.song-title {
+  font-size: 27px;
+  color: #ffffff;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+.song-subtitle {
+  font-size: 20px;
+  color: #9aa3af;
+  lines: 1;
+  text-overflow: ellipsis;
+  margin-top: 4px;
+}
+.delete-btn {
+  width: 52px;
+  height: 52px;
+  line-height: 52px;
+  font-size: 22px;
+  color: #ff6b6b;
+  background-color: #2a1518;
+  border-radius: 26px;
+  text-align: center;
+  margin-left: 10px;
+}
+
+.mini-player {
+  flex-direction: row;
+  align-items: center;
+  background-color: #17301f;
+  border-radius: 18px;
+  padding: 10px 14px;
+  margin-top: 6px;
+}
+.mini-main {
+  flex: 1;
+  flex-direction: column;
+}
+.mini-title {
+  font-size: 25px;
+  color: #ffffff;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+.mini-subtitle {
+  font-size: 19px;
+  color: #a7c4ae;
+  lines: 1;
+  text-overflow: ellipsis;
+  margin-top: 2px;
+}
+.mini-btn {
+  width: 84px;
+  height: 56px;
+  line-height: 56px;
+  font-size: 24px;
+  color: #ffffff;
+  background-color: #35c759;
+  border-radius: 28px;
+  text-align: center;
+  margin-left: 10px;
+}
+
+.player-view {
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+}
+.back-btn {
+  font-size: 24px;
+  color: #7fd4ff;
+  align-self: flex-start;
+  padding: 6px 10px;
+}
+.now-title {
+  font-size: 34px;
+  font-weight: bold;
+  color: #ffffff;
+  text-align: center;
+  lines: 2;
+  text-overflow: ellipsis;
+  margin-top: 16px;
+}
+.now-artist {
+  font-size: 24px;
+  color: #c7cdd6;
+  text-align: center;
+  lines: 1;
+  text-overflow: ellipsis;
+  margin-top: 10px;
+}
+.now-album {
+  font-size: 20px;
+  color: #8a93a1;
+  text-align: center;
+  lines: 1;
+  text-overflow: ellipsis;
+  margin-top: 4px;
+}
+.time-text {
+  font-size: 22px;
+  color: #c7cdd6;
+  text-align: center;
+  margin-top: 6px;
+}
+.controls {
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+  margin-top: 18px;
+}
+.ctrl-btn {
+  width: 92px;
+  height: 64px;
+  line-height: 64px;
+  font-size: 23px;
+  color: #ffffff;
+  background-color: #1d232e;
+  border-radius: 32px;
+  text-align: center;
+  margin-left: 6px;
+  margin-right: 6px;
+}
+.play-btn {
+  width: 108px;
+  height: 72px;
+  line-height: 72px;
+  font-size: 27px;
+  background-color: #35c759;
+  border-radius: 36px;
+}
+.small-btn {
+  height: 54px;
+  line-height: 54px;
+  font-size: 21px;
+  border-radius: 27px;
+}
+.mode-btn {
+  width: 108px;
+  color: #7fd4ff;
+}
+.volume-text {
+  width: 76px;
+  font-size: 23px;
+  color: #ffffff;
+  text-align: center;
+}
+.player-hint {
+  text-align: center;
+  margin-top: 22px;
+}
+
+.confirm-mask {
+  position: absolute;
+  left: 0px;
+  top: 0px;
+  width: 336px;
+  height: 480px;
+  background-color: rgba(0, 0, 0, 0.88);
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+.confirm-panel {
+  width: 272px;
+  flex-direction: column;
+  background-color: #1a1f28;
+  border-radius: 22px;
+  padding: 22px 18px;
+}
+.confirm-title {
+  font-size: 28px;
+  font-weight: bold;
+  color: #ffffff;
+  text-align: center;
+}
+.confirm-text {
+  font-size: 22px;
+  color: #c7cdd6;
+  text-align: center;
+  lines: 2;
+  text-overflow: ellipsis;
+  margin-top: 12px;
+}
+.confirm-row {
+  flex-direction: row;
+  justify-content: center;
+  margin-top: 22px;
+}
+.confirm-btn {
+  width: 104px;
+  height: 58px;
+  line-height: 58px;
+  font-size: 24px;
+  color: #ffffff;
+  background-color: #2a2f38;
+  border-radius: 29px;
+  text-align: center;
+  margin-left: 8px;
+  margin-right: 8px;
+}
+.confirm-danger {
+  background-color: #d93025;
+}
+</style>

@@ -1,0 +1,305 @@
+// library.js — song index + file helpers (singleton state lives in the
+// files themselves; index.json is the source of truth).
+//
+// Layout under internal://files/music/:
+//   index.json          [{id,title,artist,album,file,size,durationMs,ext}]
+//   <id>.<ext>          finished song file
+//   <id>.<ext>.part     partially received song (resume support)
+//   <id>.meta.json      begin-message metadata for the .part file
+//
+// All file APIs are callback based (@system.file). Every helper here takes
+// cb(err, data); err is null on success. fail callbacks in the quickapp
+// runtime receive (data, code), so both are folded into one Error-ish
+// object {code, message}.
+
+import file from '@system.file'
+
+export var MUSIC_DIR = 'internal://files/music'
+export var INDEX_URI = MUSIC_DIR + '/index.json'
+
+function failErr(data, code) {
+  var message = ''
+  if (typeof data === 'string') message = data
+  else if (data && data.message) message = data.message
+  else if (data !== undefined && data !== null) message = String(data)
+  return { code: (code === undefined || code === null) ? -1 : code, message: message }
+}
+
+export function songUri(fileName) {
+  return MUSIC_DIR + '/' + fileName
+}
+
+export function partUri(id, ext) {
+  return MUSIC_DIR + '/' + id + '.' + ext + '.part'
+}
+
+export function metaUri(id) {
+  return MUSIC_DIR + '/' + id + '.meta.json'
+}
+
+// Create the music directory. file.mkdir is documented in the official
+// file API; it fails when the directory already exists, which is fine.
+// As a belt-and-braces fallback (in case mkdir behaves differently on a
+// real Band 10 Pro), a failed first write is retried after writing a
+// placeholder file — see writeText/writeArrayBuffer below.
+// TODO(real-device): verify mkdir on internal://files/music.
+var dirReady = false
+export function ensureDir(cb) {
+  if (dirReady) { cb(null); return }
+  try {
+    file.mkdir({
+      uri: MUSIC_DIR,
+      recursive: true,
+      success: function () { dirReady = true; cb(null) },
+      fail: function () {
+        // Most likely "already exists". Proceed; the write retry path
+        // below covers the case where the directory really is missing.
+        dirReady = true
+        cb(null)
+      }
+    })
+  } catch (e) {
+    dirReady = true
+    cb(null)
+  }
+}
+
+function writePlaceholder(cb) {
+  // Writing any file inside the directory may create the directory on
+  // firmwares where mkdir is unavailable/quirky.
+  try {
+    file.writeText({
+      uri: MUSIC_DIR + '/.keep',
+      text: 'bandmusic',
+      success: function () { cb(null) },
+      fail: function (data, code) { cb(failErr(data, code)) }
+    })
+  } catch (e) {
+    cb({ code: -1, message: String(e) })
+  }
+}
+
+export function readText(uri, cb) {
+  try {
+    file.readText({
+      uri: uri,
+      success: function (data) { cb(null, data && data.text ? data.text : '') },
+      fail: function (data, code) { cb(failErr(data, code)) }
+    })
+  } catch (e) { cb({ code: -1, message: String(e) }) }
+}
+
+export function writeText(uri, text, cb) {
+  ensureDir(function () {
+    var attempt = function (isRetry) {
+      try {
+        file.writeText({
+          uri: uri,
+          text: text,
+          success: function () { cb(null) },
+          fail: function (data, code) {
+            if (!isRetry) {
+              dirReady = false
+              ensureDir(function () {
+                writePlaceholder(function () { attempt(true) })
+              })
+            } else {
+              cb(failErr(data, code))
+            }
+          }
+        })
+      } catch (e) { cb({ code: -1, message: String(e) }) }
+    }
+    attempt(false)
+  })
+}
+
+export function appendBuffer(uri, buffer, cb) {
+  ensureDir(function () {
+    var attempt = function (isRetry) {
+      try {
+        file.writeArrayBuffer({
+          uri: uri,
+          buffer: buffer,
+          append: true,
+          success: function () { cb(null) },
+          fail: function (data, code) {
+            if (!isRetry) {
+              dirReady = false
+              ensureDir(function () {
+                writePlaceholder(function () { attempt(true) })
+              })
+            } else {
+              cb(failErr(data, code))
+            }
+          }
+        })
+      } catch (e) { cb({ code: -1, message: String(e) }) }
+    }
+    attempt(false)
+  })
+}
+
+export function readBuffer(uri, position, length, cb) {
+  try {
+    file.readArrayBuffer({
+      uri: uri,
+      position: position,
+      length: length,
+      success: function (data) { cb(null, data ? data.buffer : null) },
+      fail: function (data, code) { cb(failErr(data, code)) }
+    })
+  } catch (e) { cb({ code: -1, message: String(e) }) }
+}
+
+export function fileInfo(uri, cb) {
+  try {
+    file.get({
+      uri: uri,
+      success: function (data) { cb(null, data) },
+      fail: function (data, code) { cb(failErr(data, code)) }
+    })
+  } catch (e) { cb({ code: -1, message: String(e) }) }
+}
+
+export function deleteFile(uri, cb) {
+  try {
+    file.delete({
+      uri: uri,
+      success: function () { cb(null) },
+      fail: function (data, code) { cb(failErr(data, code)) }
+    })
+  } catch (e) { cb({ code: -1, message: String(e) }) }
+}
+
+// Delete and ignore any error (missing file etc.).
+export function deleteQuiet(uri, cb) {
+  deleteFile(uri, function () { if (cb) cb(null) })
+}
+
+export function moveFile(srcUri, dstUri, cb) {
+  try {
+    file.move({
+      srcUri: srcUri,
+      dstUri: dstUri,
+      success: function (data) { cb(null, data) },
+      fail: function (data, code) { cb(failErr(data, code)) }
+    })
+  } catch (e) { cb({ code: -1, message: String(e) }) }
+}
+
+// ---- index.json -------------------------------------------------------
+
+function normalizeSong(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  var id = String(raw.id || '')
+  if (!id) return null
+  var ext = String(raw.ext || 'mp3').toLowerCase()
+  return {
+    id: id,
+    title: String(raw.title || id),
+    artist: String(raw.artist || ''),
+    album: String(raw.album || ''),
+    file: String(raw.file || (id + '.' + ext)),
+    size: Number(raw.size) || 0,
+    durationMs: Number(raw.durationMs) || 0,
+    ext: ext
+  }
+}
+
+export function loadIndex(cb) {
+  ensureDir(function () {
+    readText(INDEX_URI, function (err, text) {
+      if (err) {
+        // No index yet (first run) — treat as empty library and try to
+        // create the file so later writes have a directory to land in.
+        writeText(INDEX_URI, '[]', function () { cb(null, []) })
+        return
+      }
+      var songs = []
+      try {
+        var parsed = JSON.parse(text || '[]')
+        if (parsed && parsed.length !== undefined) {
+          for (var i = 0; i < parsed.length; i++) {
+            var song = normalizeSong(parsed[i])
+            if (song) songs.push(song)
+          }
+        }
+      } catch (e) {
+        songs = []
+      }
+      cb(null, songs)
+    })
+  })
+}
+
+export function saveIndex(songs, cb) {
+  var clean = []
+  for (var i = 0; i < songs.length; i++) {
+    var s = normalizeSong(songs[i])
+    if (s) clean.push(s)
+  }
+  writeText(INDEX_URI, JSON.stringify(clean), function (err) {
+    cb(err, clean)
+  })
+}
+
+export function usedBytes(songs) {
+  var total = 0
+  for (var i = 0; i < songs.length; i++) total += Number(songs[i].size) || 0
+  return total
+}
+
+export function findSong(songs, id) {
+  for (var i = 0; i < songs.length; i++) {
+    if (songs[i].id === id) return songs[i]
+  }
+  return null
+}
+
+// Remove a song file + its .part/.meta leftovers + index entry.
+// cb(err, songs) with the updated index.
+export function deleteSong(id, cb) {
+  loadIndex(function (err, songs) {
+    var target = findSong(songs, id)
+    var remaining = []
+    for (var i = 0; i < songs.length; i++) {
+      if (songs[i].id !== id) remaining.push(songs[i])
+    }
+    var uris = []
+    if (target) {
+      uris.push(songUri(target.file))
+      uris.push(partUri(target.id, target.ext))
+    }
+    uris.push(metaUri(id))
+    var idx = 0
+    var next = function () {
+      if (idx >= uris.length) {
+        saveIndex(remaining, function (saveErr, clean) {
+          cb(saveErr, clean)
+        })
+        return
+      }
+      deleteQuiet(uris[idx++], next)
+    }
+    next()
+  })
+}
+
+// ---- display formatting ----------------------------------------------
+
+export function formatBytes(bytes) {
+  var n = Number(bytes) || 0
+  if (n < 1024) return n + ' B'
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB'
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB'
+  return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB'
+}
+
+export function formatTime(seconds) {
+  var s = Math.floor(Number(seconds) || 0)
+  if (s < 0 || isNaN(s)) s = 0
+  var m = Math.floor(s / 60)
+  var r = s % 60
+  return m + ':' + (r < 10 ? '0' : '') + r
+}
