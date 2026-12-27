@@ -270,7 +270,7 @@ export default {
     var d = state.diag || {}
     this.diagText = '诊断：收' + (d.msgCount || 0) + '条 最后' + (d.lastType || '-') +
       ' 发成' + (d.sendOk || 0) + '/败' + (d.sendFail || 0) +
-      ' 状态' + d.readyState + ' 诊断' + d.diagnosis
+      ' 状态' + d.readyState + ' 诊断' + d.diagnosis + ' v' + (d.version || '?') + (d.registered ? ' 监听✓' : ' 监听✗')
     if (state.receiving) {
       this.receivingActive = true
       this.receivingTitle = state.receiving.title

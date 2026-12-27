@@ -63,6 +63,7 @@ public class TransferEngine implements BandTransport.Listener {
     private String ackId; private int ackNext; private long ackVersion;
     private String nackId; private int nackSeq; private String nackError; private long nackVersion;
     private String doneId; private boolean doneOk; private String doneError; private long doneVersion;
+    private String pongReqId; private String pongVersion; private long pongVersionSeq;
 
     public TransferEngine(Context context, Callback callback) {
         this.appContext = context.getApplicationContext();
@@ -150,6 +151,37 @@ public class TransferEngine implements BandTransport.Listener {
         }
     }
 
+    private boolean pingGate(BandTransport t) {
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            String reqId = "g" + reqCounter.incrementAndGet();
+            long before;
+            synchronized (lock) { before = pongVersionSeq; }
+            try {
+                t.send(Protocol.ping(reqId));
+            } catch (Exception e) {
+                callback.onLog("ping 发送失败: " + e.getMessage());
+                return false;
+            }
+            long deadline = System.currentTimeMillis() + 6000;
+            synchronized (lock) {
+                while (pongVersionSeq == before) {
+                    long remain = deadline - System.currentTimeMillis();
+                    if (remain <= 0) break;
+                    try { lock.wait(remain); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+                }
+                if (pongVersionSeq != before) {
+                    callback.onLog("ping 通过，手环版本=" + pongVersion);
+                    return true;
+                }
+            }
+            callback.onLog("ping 无 pong（第 " + attempt + "/2 次）");
+            if (t instanceof XiaomiWearTransport) ((XiaomiWearTransport) t).launchWearApp();
+            try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+        }
+        return false;
+    }
+
     private void sendOne(SongItem song) {
         current = song;
         abortRequested = false;
@@ -183,6 +215,15 @@ public class TransferEngine implements BandTransport.Listener {
             if (t instanceof XiaomiWearTransport) {
                 ((XiaomiWearTransport) t).launchWearApp();
                 try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+            }
+            // Version/channel gate: ping first. A pong proves the band
+            // app is running the expected build and both directions
+            // work; no pong means begin would silently time out, so
+            // fail fast with an actionable message instead.
+            if (t instanceof XiaomiWearTransport && !pingGate(t)) {
+                throw new IOException("ping 无 pong：手环应用未响应。"
+                        + "请看手环 BandMusic 歌单页诊断行（版本号/收条数/监听✓/诊断码），"
+                        + "确认一键安装已把手环端更新到最新，并保持手环应用在前台后重试");
             }
             // begin -> ack{next} gives the resume point (or done if complete).
             int seq = -1;
@@ -365,8 +406,17 @@ public class TransferEngine implements BandTransport.Listener {
         String type = msg.optString("type");
         switch (type) {
             case "pong":
+                synchronized (lock) {
+                    pongReqId = msg.optString("reqId");
+                    pongVersion = msg.optString("version", "旧版(无版本号)");
+                    pongVersionSeq++;
+                    lock.notifyAll();
+                }
                 callback.onLog("收到 pong reqId=" + msg.optString("reqId")
-                        + " 手环已收消息数=" + msg.optInt("msgCount", -1)
+                        + " 手环版本=" + msg.optString("version", "旧版(无版本号)")
+                        + " 已收=" + msg.optInt("msgCount", -1)
+                        + " 状态=" + msg.optInt("readyState", -1)
+                        + " 诊断=" + msg.optInt("diagnosis", -1)
                         + " ✓ 双向通道通");
                 break;
             case "hello_ack":

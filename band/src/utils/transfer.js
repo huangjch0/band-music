@@ -37,6 +37,7 @@ import {
 import * as player from './player.js'
 
 var APP_TAG = 'bandmusic'
+var BAND_VERSION = '0.2.4'
 var PROTOCOL_V = 1
 var DEFAULT_CHUNK_SIZE = 7680
 var VERIFY_READ_SIZE = 65536
@@ -55,10 +56,12 @@ var connect = null
 var listeners = []
 var queue = []
 var processing = false
+var processingSince = 0
+var queueGeneration = 0
 
 var state = {
   connected: false,
-  diag: { msgCount: 0, lastType: '', sendOk: 0, sendFail: 0, readyState: -1, diagnosis: -1 },
+  diag: { msgCount: 0, lastType: '', sendOk: 0, sendFail: 0, readyState: -1, diagnosis: -1, registered: false, version: BAND_VERSION },
   receiving: null,   // {id,title,size,receivedBytes,percent}
   lastError: ''
 }
@@ -180,7 +183,7 @@ function expectedChunkLen(sess, seq) {
 function handleHello(msg, done) {
   loadIndex(function (err, songs) {
     send({
-      type: 'hello_ack',
+      type: 'hello_ack', version: BAND_VERSION,
       songs: songSummaries(songs),
       usedBytes: usedBytes(songs)
     })
@@ -566,7 +569,7 @@ function handleDelete(msg, done) {
 
 function processMessage(msg, done) {
   switch (msg.type) {
-    case 'ping': send({ type: 'pong', reqId: msg.reqId, msgCount: state.diag.msgCount }); done(); break
+    case 'ping': send({ type: 'pong', reqId: msg.reqId, msgCount: state.diag.msgCount, version: BAND_VERSION, readyState: state.diag.readyState, diagnosis: state.diag.diagnosis, registered: state.diag.registered }); done(); break
     case 'hello': handleHello(msg, done); break
     case 'query': handleQuery(msg, done); break
     case 'begin': handleBegin(msg, done); break
@@ -595,6 +598,8 @@ function pumpQueue() {
   var msg = queue.shift()
   if (!msg) return
   processing = true
+  processingSince = Date.now()
+  var gen = queueGeneration
   var finished = false
   var timeoutMs = HANDLER_TIMEOUT_MS[msg.type] || HANDLER_TIMEOUT_MS.other
   var watchdog = setTimeout(function () {
@@ -613,8 +618,11 @@ function pumpQueue() {
     if (finished) return
     finished = true
     clearTimeout(watchdog)
-    processing = false
-    pumpQueue()
+    if (gen === queueGeneration) {
+      processing = false
+      processingSince = 0
+      pumpQueue()
+    }
   }
   try {
     processMessage(msg, done)
@@ -668,6 +676,28 @@ function onRawMessage(data) {
       return true
     })
   }
+  if (msg.type === 'ping') {
+    // Out-of-band: pong must reply even if a file handler is wedged
+    // in the queue, otherwise the phone cannot distinguish a dead
+    // channel from a busy band.
+    send({ type: 'pong', reqId: msg.reqId, msgCount: state.diag.msgCount,
+           version: BAND_VERSION, readyState: state.diag.readyState,
+           diagnosis: state.diag.diagnosis, registered: state.diag.registered,
+           queued: queue.length, processing: processing })
+    return
+  }
+  if (msg.type === 'begin' && processing && processingSince &&
+      Date.now() - processingSince > 30000) {
+    // Self-heal a wedged handler (its file callback never fired and
+    // even the watchdog path failed): abandon it and let this begin
+    // through. Generation guard makes the old handler's late done()
+    // a no-op for queue state.
+    state.lastError = '队列自愈：放弃卡死的处理'
+    emit('error')
+    queueGeneration++
+    processing = false
+    processingSince = 0
+  }
   queue.push(msg)
   pumpQueue()
 }
@@ -684,7 +714,9 @@ export function init() {
     return
   }
   if (!connect) return
-  connect.onmessage = function (data) { onRawMessage(data) }
+  connect.onmessage = function (evt) { onRawMessage(evt && evt.data !== undefined ? evt.data : evt) }
+  state.diag.registered = true
+  emit('diag')
   connect.onopen = function () {
     state.connected = true
     emit('connection')
