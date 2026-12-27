@@ -13,7 +13,7 @@
     <div class="list-view" if="{{showListView}}">
       <text class="app-title">本地音乐</text>
       <text class="app-subtitle">{{countText}} · {{totalText}} · {{connectedText}}</text>
-      <text class="hint">播放前请在手环系统设置中连接蓝牙耳机</text>
+      <text class="headset-entry" onclick="openHeadset">🎧 蓝牙耳机连接说明</text>
 
       <div class="empty" if="{{showEmpty}}">
         <text class="empty-title">暂无歌曲</text>
@@ -66,7 +66,22 @@
         <text class="volume-text">{{volumeText}}</text>
         <text class="ctrl-btn small-btn" onclick="onVolumeUp">音量+</text>
       </div>
-      <text class="hint player-hint">耳机按键可控制播放/暂停；未连接时请先在手环系统设置中配对蓝牙耳机</text>
+      <text class="hint player-hint">耳机按键可控制播放/暂停；未连接时先打开桌面「耳机」应用连接（见歌单页耳机说明）</text>
+    </div>
+
+    <!-- ===== Headset guide view ===== -->
+    <div class="headset-view" if="{{showHeadsetView}}">
+      <text class="back-btn" onclick="backToList">‹ 歌单</text>
+      <text class="headset-title">蓝牙耳机</text>
+      <scroll class="headset-scroll" scroll-y="true">
+        <text class="headset-text">手环系统本身不支持连接蓝牙耳机，需要先安装 Canopus 蓝牙音频模块（固件 3.101.043 已适配）。</text>
+        <text class="headset-step">1. 手机用 AstroBox 安装 Canopus 管理器并激活（重启后需重新激活）</text>
+        <text class="headset-step">2. 在 AstroBox 资源里安装「蓝牙音频扩展」模块，重启手环后再次激活 Canopus</text>
+        <text class="headset-step">3. 打开手环桌面新增的「耳机」应用，耳机进配对模式，点「搜索耳机」并点按连接</text>
+        <text class="headset-step">4. 显示「已连接」后回到本应用播放；以后耳机开机，在「耳机」应用点「连接上次耳机」即可</text>
+        <text class="headset-text">连不上时：确认固件为 3.101.043、模块已激活、耳机在配对模式；配对记录不一致时在「耳机」应用点「重新配对」。</text>
+        <text class="headset-text">说明：耳机连接由模块的「耳机」应用管理，本应用无法直接扫描或显示耳机状态；播放音频是否经模块输出到耳机需真机确认。</text>
+      </scroll>
     </div>
 
     <!-- ===== Delete confirmation overlay ===== -->
@@ -100,6 +115,7 @@ export default {
     view: 'list',
     showListView: true,
     showPlayerView: false,
+    showHeadsetView: false,
     songs: [],
     showSongs: false,
     showEmpty: true,
@@ -165,6 +181,7 @@ export default {
   updateViewFlags() {
     this.showListView = this.view === 'list'
     this.showPlayerView = this.view === 'player'
+    this.showHeadsetView = this.view === 'headset'
   },
 
   buildDisplaySongs() {
@@ -289,6 +306,11 @@ export default {
     this.view = 'player'
     this.updateViewFlags()
     this.syncPlayer('state')
+  },
+
+  openHeadset() {
+    this.view = 'headset'
+    this.updateViewFlags()
   },
 
   backToList() {
@@ -566,6 +588,45 @@ export default {
 .player-hint {
   text-align: center;
   margin-top: 22px;
+}
+
+.headset-entry {
+  font-size: 22px;
+  color: #7fd4ff;
+  background-color: #14202e;
+  border-radius: 14px;
+  padding: 10px 14px;
+  margin-top: 8px;
+  margin-bottom: 10px;
+  text-align: center;
+}
+.headset-view {
+  flex: 1;
+  flex-direction: column;
+}
+.headset-title {
+  font-size: 32px;
+  font-weight: bold;
+  color: #ffffff;
+  margin-top: 6px;
+  margin-bottom: 10px;
+}
+.headset-scroll {
+  flex: 1;
+  flex-direction: column;
+}
+.headset-text {
+  font-size: 21px;
+  color: #c7cdd6;
+  margin-bottom: 14px;
+}
+.headset-step {
+  font-size: 22px;
+  color: #ffffff;
+  background-color: #14181f;
+  border-radius: 14px;
+  padding: 12px 14px;
+  margin-bottom: 10px;
 }
 
 .confirm-mask {
