@@ -17,6 +17,29 @@ import file from '@system.file'
 export var MUSIC_DIR = 'internal://files/music'
 export var INDEX_URI = MUSIC_DIR + '/index.json'
 
+// Vela file callbacks are not guaranteed to fire on every firmware
+// path (observed: a hung callback wedges the transfer queue forever,
+// so begin never gets its ack). Every helper therefore races its
+// callback against a timeout and reports an error instead of hanging.
+var FILE_CB_TIMEOUT_MS = 4000
+function guardCb(cb, makeErr) {
+  var fired = false
+  var timer = setTimeout(function () {
+    if (fired) return
+    fired = true
+    cb(makeErr())
+  }, FILE_CB_TIMEOUT_MS)
+  return function () {
+    if (fired) return
+    fired = true
+    clearTimeout(timer)
+    cb.apply(null, arguments)
+  }
+}
+function timeoutErr(what) {
+  return { code: -2, message: what + ' timeout (no file callback)' }
+}
+
 function failErr(data, code) {
   var message = ''
   if (typeof data === 'string') message = data
@@ -44,8 +67,9 @@ export function metaUri(id) {
 // placeholder file — see writeText/writeArrayBuffer below.
 // TODO(real-device): verify mkdir on internal://files/music.
 var dirReady = false
-export function ensureDir(cb) {
-  if (dirReady) { cb(null); return }
+export function ensureDir(cb0) {
+  if (dirReady) { cb0(null); return }
+  var cb = guardCb(cb0, function () { dirReady = true; return null })
   try {
     file.mkdir({
       uri: MUSIC_DIR,
@@ -79,7 +103,8 @@ function writePlaceholder(cb) {
   }
 }
 
-export function readText(uri, cb) {
+export function readText(uri, cb0) {
+  var cb = guardCb(cb0, function () { return timeoutErr('readText') })
   try {
     file.readText({
       uri: uri,
@@ -89,7 +114,8 @@ export function readText(uri, cb) {
   } catch (e) { cb({ code: -1, message: String(e) }) }
 }
 
-export function writeText(uri, text, cb) {
+export function writeText(uri, text, cb0) {
+  var cb = guardCb(cb0, function () { return timeoutErr('writeText') })
   ensureDir(function () {
     var attempt = function (isRetry) {
       try {
@@ -115,13 +141,20 @@ export function writeText(uri, text, cb) {
 }
 
 export function appendBuffer(uri, buffer, cb) {
+  writeBuffer(uri, buffer, true, cb)
+}
+
+// append=false truncates/creates: used for chunk 0 so a stale .part
+// from an earlier transfer can never pollute a fresh one.
+export function writeBuffer(uri, buffer, append, cb0) {
+  var cb = guardCb(cb0, function () { return timeoutErr('writeArrayBuffer') })
   ensureDir(function () {
     var attempt = function (isRetry) {
       try {
         file.writeArrayBuffer({
           uri: uri,
           buffer: buffer,
-          append: true,
+          append: append,
           success: function () { cb(null) },
           fail: function (data, code) {
             if (!isRetry) {
@@ -140,7 +173,8 @@ export function appendBuffer(uri, buffer, cb) {
   })
 }
 
-export function readBuffer(uri, position, length, cb) {
+export function readBuffer(uri, position, length, cb0) {
+  var cb = guardCb(cb0, function () { return timeoutErr('readArrayBuffer') })
   try {
     file.readArrayBuffer({
       uri: uri,
@@ -152,7 +186,8 @@ export function readBuffer(uri, position, length, cb) {
   } catch (e) { cb({ code: -1, message: String(e) }) }
 }
 
-export function fileInfo(uri, cb) {
+export function fileInfo(uri, cb0) {
+  var cb = guardCb(cb0, function () { return timeoutErr('file.get') })
   try {
     file.get({
       uri: uri,
@@ -162,7 +197,8 @@ export function fileInfo(uri, cb) {
   } catch (e) { cb({ code: -1, message: String(e) }) }
 }
 
-export function deleteFile(uri, cb) {
+export function deleteFile(uri, cb0) {
+  var cb = guardCb(cb0, function () { return timeoutErr('file.delete') })
   try {
     file.delete({
       uri: uri,
@@ -177,7 +213,8 @@ export function deleteQuiet(uri, cb) {
   deleteFile(uri, function () { if (cb) cb(null) })
 }
 
-export function moveFile(srcUri, dstUri, cb) {
+export function moveFile(srcUri, dstUri, cb0) {
+  var cb = guardCb(cb0, function () { return timeoutErr('file.move') })
   try {
     file.move({
       srcUri: srcUri,

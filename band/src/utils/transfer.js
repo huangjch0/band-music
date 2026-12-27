@@ -30,7 +30,7 @@ import interconnect from '@system.interconnect'
 import { crc32, createCrc32, base64Decode } from './codec.js'
 import {
   MUSIC_DIR, songUri, partUri, metaUri,
-  ensureDir, readText, writeText, appendBuffer, readBuffer,
+  ensureDir, readText, writeText, appendBuffer, writeBuffer, readBuffer,
   fileInfo, deleteQuiet, moveFile,
   loadIndex, saveIndex, usedBytes, findSong, deleteSong
 } from './library.js'
@@ -76,18 +76,39 @@ function send(obj) {
   if (!connect) return
   obj.app = APP_TAG
   obj.v = PROTOCOL_V
-  var text
-  try { text = JSON.stringify(obj) } catch (e) { return }
-  try {
-    connect.send({
-      data: text,
-      success: function () {},
-      fail: function () {
-        state.lastError = '发送失败（连接已断开？）'
-        emit('error')
+  // Official interconnect doc: connect.send data is an Object, and
+  // community apps pass the object itself (runtime serialises it to
+  // JSON for the phone). Passing a JSON *string* here was the prime
+  // suspect for acks never reaching the phone on real hardware, so
+  // send the object; only if the runtime rejects it, retry once with
+  // the string form.
+  var triedString = false
+  var attempt = function (payload) {
+    try {
+      connect.send({
+        data: payload,
+        success: function () {},
+        fail: function (data, code) {
+          if (!triedString) {
+            triedString = true
+            var text
+            try { text = JSON.stringify(obj) } catch (e) { return }
+            attempt(text)
+            return
+          }
+          state.lastError = '发送失败（连接已断开？）' +
+            (code !== undefined ? ' code=' + code : '')
+          emit('error')
+        }
+      })
+    } catch (e) {
+      if (!triedString) {
+        triedString = true
+        try { attempt(JSON.stringify(obj)) } catch (e2) { /* ignore */ }
       }
-    })
-  } catch (e) { /* ignore */ }
+    }
+  }
+  attempt(obj)
 }
 
 function songSummaries(songs) {
@@ -292,7 +313,7 @@ function handleChunk(msg, done) {
     done()
     return
   }
-  appendBuffer(partUri(session.id, session.ext), bytes, function (err) {
+  writeBuffer(partUri(session.id, session.ext), bytes, seq !== 0, function (err) {
     if (err) {
       send({
         type: 'nack', id: id, seq: seq,
@@ -472,15 +493,38 @@ function processMessage(msg, done) {
   }
 }
 
+function replyError(msg, error) {
+  if (msg.type === 'begin' || msg.type === 'chunk') {
+    send({ type: 'nack', id: String(msg.id || ''),
+           seq: Number(msg.seq) || 0, error: error })
+  } else if (msg.type === 'end') {
+    send({ type: 'done', id: String(msg.id || ''), ok: false, error: error })
+  } else if (msg.type === 'hello' || msg.type === 'query') {
+    send({ type: 'state', reqId: msg.reqId, songs: [], usedBytes: 0,
+           error: error })
+  }
+}
+
 function pumpQueue() {
   if (processing) return
   var msg = queue.shift()
   if (!msg) return
   processing = true
   var finished = false
+  var watchdog = setTimeout(function () {
+    // A handler whose file callback never fired must not wedge the
+    // queue (that is exactly how begin retries all went unanswered).
+    // Report the failure to the phone and move on; a late ack from
+    // the original handler is harmless (phone dedupes by seq).
+    state.lastError = '处理 ' + msg.type + ' 超时'
+    emit('error')
+    replyError(msg, 'band handler timeout: ' + msg.type)
+    done()
+  }, 7000)
   var done = function () {
     if (finished) return
     finished = true
+    clearTimeout(watchdog)
     processing = false
     pumpQueue()
   }
@@ -489,18 +533,34 @@ function pumpQueue() {
   } catch (e) {
     state.lastError = '处理消息失败：' + String(e)
     emit('error')
+    replyError(msg, 'band exception: ' + String(e))
     done()
   }
 }
 
 function onRawMessage(data) {
-  var text = ''
-  if (typeof data === 'string') text = data
-  else if (data && typeof data.data === 'string') text = data.data
-  else if (data) text = String(data)
-  if (!text) return
   var msg = null
-  try { msg = JSON.parse(text) } catch (e) { return }
+  if (data && typeof data === 'object' && data.type) {
+    msg = data
+  } else if (data && typeof data === 'object' &&
+             data.data && typeof data.data === 'object' && data.data.type) {
+    msg = data.data
+  } else {
+    var text = ''
+    if (typeof data === 'string') text = data
+    else if (data && typeof data.data === 'string') text = data.data
+    else if (data) text = String(data)
+    if (!text) return
+    try { msg = JSON.parse(text) } catch (e) { return }
+    // Tolerate a {data: "<json>"} / {data: {...}} wrapper.
+    if (msg && !msg.type && msg.data !== undefined) {
+      if (typeof msg.data === 'string') {
+        try { msg = JSON.parse(msg.data) } catch (e) { return }
+      } else if (msg.data && typeof msg.data === 'object') {
+        msg = msg.data
+      }
+    }
+  }
   if (!msg || typeof msg !== 'object' || !msg.type) return
   // Tolerate a missing app tag, reject a mismatched one.
   if (msg.app !== undefined && msg.app !== APP_TAG) return

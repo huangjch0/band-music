@@ -1,1 +1,14 @@
-{"description": "Xiaomi Band 10 Pro standalone local music player (Vela JS quick app)", "devDependencies": {"aiot-toolkit": "^2.0.5"}, "name": "bandmusic", "scripts": {"build": "aiot build", "release": "aiot release", "watch": "aiot watch"}, "version": "0.2.0", "versionName": null}
+{
+  "description": "Xiaomi Band 10 Pro standalone local music player (Vela JS quick app)",
+  "devDependencies": {
+    "aiot-toolkit": "^2.0.5"
+  },
+  "name": "bandmusic",
+  "scripts": {
+    "build": "aiot build",
+    "release": "aiot release",
+    "watch": "aiot watch"
+  },
+  "version": "0.2.1",
+  "versionName": null
+}

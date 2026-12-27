@@ -115,13 +115,35 @@ public final class Protocol {
         return base("delete").put("id", id).toString();
     }
 
-    /** Parse an inbound message; returns null if it is not ours. */
+    /**
+     * Parse an inbound message; returns null if it is not ours.
+     * Tolerant about transport wrapping: the band runtime may deliver
+     * the object as-is, or wrapped as {"data": {...}} / {"data": "<json>"}.
+     * A missing app/v tag is tolerated (type is what routes), a wrong
+     * app tag is not.
+     */
     public static JSONObject parse(String json) {
         if (json == null) return null;
+        String text = json.trim();
+        // Strip BOM / NUL padding some runtimes add.
+        while (!text.isEmpty() && (text.charAt(0) == '\uFEFF' || text.charAt(0) == 0)) {
+            text = text.substring(1).trim();
+        }
+        if (text.isEmpty()) return null;
         try {
-            JSONObject o = new JSONObject(json);
-            if (!APP.equals(o.optString("app"))) return null;
-            if (o.optInt("v", -1) != VERSION) return null;
+            JSONObject o = new JSONObject(text);
+            for (int depth = 0; depth < 3 && o.optString("type").isEmpty(); depth++) {
+                Object data = o.opt("data");
+                if (data instanceof JSONObject) {
+                    o = (JSONObject) data;
+                } else if (data instanceof String) {
+                    o = new JSONObject(((String) data).trim());
+                } else {
+                    break;
+                }
+            }
+            String app = o.optString("app");
+            if (!app.isEmpty() && !APP.equals(app)) return null;
             if (o.optString("type").isEmpty()) return null;
             return o;
         } catch (JSONException e) {

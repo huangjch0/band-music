@@ -164,12 +164,18 @@ public class TransferEngine implements BandTransport.Listener {
             for (int attempt = 1; attempt <= MAX_ATTEMPTS && seq < 0; attempt++) {
                 Snapshot snap = snapshot();
                 t.send(Protocol.begin(song));
-                WaitResult r = waitFor(song.id, -1, -1, snap, ACK_TIMEOUT_MS);
+                // nackSeq=0: a band nack for begin (invalid begin /
+                // meta write failed / handler timeout) must surface
+                // with its reason instead of looking like silence.
+                WaitResult r = waitFor(song.id, -1, 0, snap, ACK_TIMEOUT_MS);
                 if (r.kind == WaitResult.Kind.ACK) {
                     seq = Math.min(r.next, chunks);
                 } else if (r.kind == WaitResult.Kind.DONE) {
                     finishFromDone(song, r);
                     return;
+                } else if (r.kind == WaitResult.Kind.NACK) {
+                    throw new IOException("手环拒绝 begin：" + r.error
+                            + "（请确认手环端 BandMusic 在前台后重试）");
                 } else {
                     callback.onLog("begin 无 ack（第 " + attempt + "/" + MAX_ATTEMPTS + " 次）");
                 }
@@ -282,7 +288,14 @@ public class TransferEngine implements BandTransport.Listener {
     @Override
     public void onMessage(String json) {
         JSONObject msg = Protocol.parse(json);
-        if (msg == null) return;
+        if (msg == null) {
+            // Never swallow an unparsable reply silently: it is the
+            // first clue when acks seem to vanish on real hardware.
+            String raw = json == null ? "null" : json.trim();
+            if (raw.length() > 160) raw = raw.substring(0, 160) + "…";
+            callback.onLog("收到无法解析的手环消息：" + raw);
+            return;
+        }
         String type = msg.optString("type");
         switch (type) {
             case "hello_ack":
