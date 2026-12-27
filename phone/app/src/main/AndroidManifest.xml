@@ -30,5 +30,15 @@
             android:exported="false"
             android:label="一键安装到手环"
             android:configChanges="orientation|screenSize|keyboardHidden" />
+        <activity
+            android:name=".carrier.CarrierActivity"
+            android:exported="false"
+            android:label="表盘传歌"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+        <activity
+            android:name=".connect.ConnectActivity"
+            android:exported="false"
+            android:label="直连传歌"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
     </application>
 </manifest>

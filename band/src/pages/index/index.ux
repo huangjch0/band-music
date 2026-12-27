@@ -18,7 +18,7 @@
 
       <div class="empty" if="{{showEmpty}}">
         <text class="empty-title">暂无歌曲</text>
-        <text class="empty-text">请打开手机上的 BandMusic 应用，把歌曲传输到手环</text>
+        <text class="empty-text">手机选歌后点「表盘传歌」，在手环切换到传歌表盘释放，再回来即可看到</text>
       </div>
 
       <list class="song-list" if="{{showSongs}}">
@@ -118,7 +118,7 @@ import prompt from '@system.prompt'
 import * as player from '../../utils/player.js'
 import * as transfer from '../../utils/transfer.js'
 import * as headset from '../../utils/headset.js'
-import { loadIndex, deleteSong, usedBytes, formatBytes, formatTime } from '../../utils/library.js'
+import { loadIndex, importCarrier, deleteSong, usedBytes, formatBytes, formatTime } from '../../utils/library.js'
 
 var unsubPlayer = null
 var unsubTransfer = null
@@ -204,9 +204,12 @@ export default {
 
   refreshLibrary() {
     var self = this
-    loadIndex(function (err, songs) {
-      player.setSongs(songs)
-      self.syncPlayer('songs')
+    // Pick up songs dropped by the carrier watchface, then reload.
+    importCarrier(function () {
+      loadIndex(function (err, songs) {
+        player.setSongs(songs)
+        self.syncPlayer('songs')
+      })
     })
   },
 
@@ -377,6 +380,16 @@ export default {
     else if (state.status === 'error') this.headsetStatusText = '出错：' + (state.error || '连接失败')
     else if (state.lastName) this.headsetStatusText = '未连接（上次：' + state.lastName + '）'
     else this.headsetStatusText = '未连接'
+    // Native-module song transfer: refresh library when progress/done changes.
+    var tr = state.transfer
+    if (tr) {
+      var key = (tr.id || '') + ':' + (tr.received || 0) + ':' + (tr.done ? 1 : 0)
+      if (key !== this._lastTransferKey) {
+        this._lastTransferKey = key
+        if (tr.receiving) this.headsetStatusText = '正在接收歌曲 ' + Math.floor((tr.received || 0) * 100 / Math.max(1, tr.size || 1)) + '%'
+        this.refreshLibrary()
+      }
+    }
   },
 
   onHeadsetScan() {

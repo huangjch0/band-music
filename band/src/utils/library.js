@@ -285,6 +285,57 @@ export function saveIndex(songs, cb) {
   })
 }
 
+// ---- carrier watchface import -----------------------------------------
+// The Lua carrier watchface drops song files plus bandmusic-import.json
+// ([{id,title,artist,album,file,size,durationMs,ext}]) into this
+// directory. Merge entries whose file actually exists into index.json.
+// Idempotent: ids already indexed are skipped, so re-running the
+// carrier or reopening the app never duplicates songs.
+export var IMPORT_URI = MUSIC_DIR + '/bandmusic-import.json'
+var importing = false
+export function importCarrier(cb) {
+  if (importing) { cb(null, 0); return }
+  importing = true
+  var done = function (err, added) { importing = false; cb(err, added || 0) }
+  readText(IMPORT_URI, function (err, text) {
+    if (err || !text) { done(null, 0); return }
+    var entries = []
+    try {
+      var parsed = JSON.parse(text)
+      if (parsed && parsed.length !== undefined) {
+        for (var i = 0; i < parsed.length; i++) {
+          var s = normalizeSong(parsed[i])
+          if (s) entries.push(s)
+        }
+      }
+    } catch (e) { done(null, 0); return }
+    if (!entries.length) { done(null, 0); return }
+    loadIndex(function (loadErr, songs) {
+      var idx = 0
+      var added = 0
+      var next = function () {
+        if (idx >= entries.length) {
+          if (!added) { done(null, 0); return }
+          saveIndex(songs, function (saveErr) { done(saveErr, added) })
+          return
+        }
+        var entry = entries[idx++]
+        if (findSong(songs, entry.id)) { next(); return }
+        fileInfo(songUri(entry.file), function (infoErr, info) {
+          var len = info ? Number(info.length || info.size) || 0 : 0
+          if (!infoErr && len > 0) {
+            if (!entry.size) entry.size = len
+            songs.push(entry)
+            added++
+          }
+          next()
+        })
+      }
+      next()
+    })
+  })
+}
+
 export function usedBytes(songs) {
   var total = 0
   for (var i = 0; i < songs.length; i++) total += Number(songs[i].size) || 0

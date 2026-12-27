@@ -330,5 +330,65 @@ public final class WearInstaller {
         }
     }
 
+    // ---- Canopus L2 0x43 通道（ADR-CAN-008，认证后同一会话） ----
+
+    /** L2 通道号 'C'；报文 [0x43][op=2 WriteEnc][AES-128-CTR(encKey, CPC2 信封)]。 */
+    public static final int CH_CANOPUS = 0x43;
+
+    /** 发一条 CPC2 信封（明文入参，本方法加密）。须先 authenticate。 */
+    public void sendCanopus(byte[] cpc2Envelope) throws InstallException {
+        if (encKey == null) throw new InstallException("尚未认证，不能发 Canopus 帧");
+        byte[] body = WearProtocol.encryptV2(encKey, cpc2Envelope);
+        byte[] payload = new byte[2 + body.length];
+        payload[0] = CH_CANOPUS;
+        payload[1] = (byte) WearProtocol.OP_ENCRYPTED;
+        System.arraycopy(body, 0, payload, 2, body.length);
+        try {
+            write(WearProtocol.encodeFrame(WearProtocol.PKT_DATA, seq & 0xFF, payload));
+            seq = (seq + 1) & 0xFF;
+        } catch (IOException e) {
+            throw new InstallException("蓝牙写入失败：" + e.getMessage());
+        }
+    }
+
+    /**
+     * 等下一条手环发来的 CPC2 信封（解密后明文）；超时返回 null，断连抛 InstallException。
+     * 非 Canopus 帧保留在 pending 供其它等待使用（PKT_ACK 直接丢弃，避免堆积）。
+     */
+    public byte[] pollCanopus(long timeoutMs) throws InstallException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (true) {
+            for (WearProtocol.Frame f : pending) {
+                byte[] env = canopusEnvelopeOf(f);
+                if (env != null) { pending.remove(f); return env; }
+            }
+            long remain = deadline - System.currentTimeMillis();
+            if (remain <= 0) return null;
+            if (closed && inbox.isEmpty())
+                throw new InstallException("连接已断开"
+                        + (readError != null ? "：" + readError : ""));
+            try {
+                WearProtocol.Frame f = inbox.poll(Math.min(remain, 200), TimeUnit.MILLISECONDS);
+                if (f == null) continue;
+                byte[] env = canopusEnvelopeOf(f);
+                if (env != null) return env;
+                if (f.type != WearProtocol.PKT_ACK) pending.addLast(f);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new InstallException("已取消");
+            }
+        }
+    }
+
+    private byte[] canopusEnvelopeOf(WearProtocol.Frame f) {
+        if (f.type != WearProtocol.PKT_DATA || f.payload.length < 2
+                || (f.payload[0] & 0xFF) != CH_CANOPUS) return null;
+        byte[] body = Arrays.copyOfRange(f.payload, 2, f.payload.length);
+        if (f.payload[1] == WearProtocol.OP_ENCRYPTED && decKey != null)
+            return WearProtocol.encryptV2(decKey, body); // CTR 对称
+        if (f.payload[1] == WearProtocol.OP_PLAINTEXT) return body;
+        return null;
+    }
+
     private void log(String line) { progress.onLog(line); }
 }

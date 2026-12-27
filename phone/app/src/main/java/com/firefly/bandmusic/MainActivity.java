@@ -99,7 +99,7 @@ public class MainActivity extends Activity implements TransferEngine.Callback {
 
         RadioGroup modes = new RadioGroup(this);
         modes.setOrientation(RadioGroup.HORIZONTAL);
-        RadioButton rbXiaomi = radio("小米穿戴 SDK（真机）", 1);
+        RadioButton rbXiaomi = radio("小米穿戴 SDK / interconnect（兜底）", 1);
         RadioButton rbLoopback = radio("模拟手环（协议自测）", 2);
         modes.addView(rbXiaomi);
         modes.addView(rbLoopback);
@@ -144,6 +144,14 @@ public class MainActivity extends Activity implements TransferEngine.Callback {
                 startActivity(new Intent(this,
                         com.firefly.bandmusic.install.InstallActivity.class))));
         root.addView(rowInstall);
+
+        // 直连传歌：CanopusConnect 原生桥（推荐通道）；表盘传歌入口已移除
+        LinearLayout rowConnect = buttonRow();
+        rowConnect.addView(button("直连传歌（推荐）", v -> startConnect()));
+        root.addView(rowConnect);
+        root.addView(text("传歌推荐用「直连传歌」：先选歌，再点它直连手环模块传输。"
+                + "需退出小米运动健康、保持手环靠近；传完打开手环 BandMusic 即可看到。"
+                + "上面的小米穿戴 SDK / interconnect 通道为兜底。", 12, MUTED, false));
 
         Switch transcodeSwitch = new Switch(this);
         transcodeSwitch.setText("转码为 AAC（未实现：MediaCodec 管线待开发，非 MP3/AAC/M4A 将被标记不支持）");
@@ -211,9 +219,9 @@ public class MainActivity extends Activity implements TransferEngine.Callback {
                     + "用于验证队列/分片/断点续传，不会传到真手环。");
             bannerView.setTextColor(ACCENT);
         } else {
-            bannerView.setText("当前通道：小米穿戴 SDK（官方通道）。"
-                    + "需小米运动健康已绑定手环、手环端 BandMusic 已打开；"
-                    + "点「连接手环」授权后即可传输。");
+            bannerView.setText("当前通道：小米穿戴 SDK / interconnect（兜底，暂不通）。"
+                    + "传歌请用下方「直连传歌（推荐）」；此通道需小米运动健康已绑定手环、"
+                    + "手环端 BandMusic 已打开。");
             bannerView.setTextColor(WARN);
         }
     }
@@ -360,6 +368,42 @@ public class MainActivity extends Activity implements TransferEngine.Callback {
         selectedIndex = -1;
         refreshQueue();
         log("队列已清空（手环上的歌曲不受影响）");
+    }
+
+    /** 直连传歌：把队列中待传歌曲交接给 ConnectActivity（CanopusConnect）。 */
+    private void startConnect() {
+        List<SongItem> todo = new ArrayList<>();
+        synchronized (queue) {
+            for (SongItem s : queue) {
+                if (s.status == SongItem.Status.QUEUED
+                        || s.status == SongItem.Status.ABORTED
+                        || s.status == SongItem.Status.FAILED) {
+                    todo.add(s);
+                }
+            }
+        }
+        if (todo.isEmpty()) {
+            toast("队列里没有待传歌曲：先点「选择音乐」选歌");
+            log("直连传歌：队列里没有待传歌曲（已完成/不支持的不算），先选择音乐。");
+            return;
+        }
+        com.firefly.bandmusic.carrier.CarrierQueue.set(todo);
+        ArrayList<String> uris = new ArrayList<>();
+        for (SongItem s : todo) uris.add(s.uri.toString());
+        Intent intent = new Intent(this,
+                com.firefly.bandmusic.connect.ConnectActivity.class);
+        intent.putStringArrayListExtra(
+                com.firefly.bandmusic.connect.ConnectActivity.EXTRA_URIS, uris);
+        log("直连传歌：" + todo.size() + " 首待传，打开直连传输页…"
+                + "（需退出小米运动健康、保持手环靠近）");
+        startActivity(intent);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 直连传歌页可能已把歌曲状态写回 DONE/FAILED，回来刷新队列
+        if (queueAdapter != null) refreshQueue();
     }
 
     // ---- TransferEngine.Callback (background threads) ------------------------

@@ -50,6 +50,7 @@ function applySnapshot(snapshot) {
   state.connectedAddress = snapshot.connectedAddress || ''
   state.lastName = snapshot.lastName || state.lastName
   state.error = snapshot.error || ''
+  if (snapshot.transfer) state.transfer = snapshot.transfer
   emit()
 }
 
