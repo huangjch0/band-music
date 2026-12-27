@@ -45,6 +45,8 @@ public class XiaomiWearTransport implements BandTransport {
     private volatile boolean connected;
     private volatile boolean connecting;
     private MessageApi messageApi;
+    /** Node id the message listener is currently registered for, or null. */
+    private volatile String registeredNodeId;
 
     private final OnMessageReceivedListener messageListener = (nodeId, message) -> {
         Listener l = listener;
@@ -68,6 +70,11 @@ public class XiaomiWearTransport implements BandTransport {
                         @Override
                         public void onServiceDisconnected() {
                             Log.w(TAG, "wear service disconnected");
+                            // Registration may not survive service restart;
+                            // force re-register on next connect (self-heal
+                            // covers the already-registered case).
+                            registeredNodeId = null;
+                            connecting = false;
                             setConnected(false, "小米穿戴服务已断开");
                         }
                     });
@@ -83,6 +90,11 @@ public class XiaomiWearTransport implements BandTransport {
      */
     public synchronized void connect() {
         if (connecting) return;
+        if (connected && registeredNodeId != null) {
+            // Idempotent: already connected with a live listener.
+            notifyState(true, "已连接手环" + (node != null ? "：" + node.name : ""));
+            return;
+        }
         connecting = true;
         notifyState(false, "正在查找已连接的手环…");
         Wearable.getNodeApi(context).getConnectedNodes()
@@ -115,17 +127,78 @@ public class XiaomiWearTransport implements BandTransport {
     }
 
     private void registerListener(Node target) {
+        registerListener(target, true);
+    }
+
+    /**
+     * Register the message listener, guarding against the SDK's
+     * "IllegalStateException: you have registered" on duplicate
+     * registration for the same node. If registration still fails with
+     * that error (stale registration from an earlier session), remove
+     * the old listener and retry once instead of dropping the channel.
+     */
+    private void registerListener(Node target, boolean allowSelfHeal) {
         messageApi = Wearable.getMessageApi(context);
+        if (target.id.equals(registeredNodeId)) {
+            connecting = false;
+            setConnected(true, "已连接手环：" + target.name);
+            checkWearAppInstalled(target);
+            return;
+        }
+        // Different node than before: unregister the old one first.
+        String old = registeredNodeId;
+        if (old != null) {
+            registeredNodeId = null;
+            try {
+                messageApi.removeListener(old);
+            } catch (Exception e) {
+                Log.w(TAG, "removeListener(old) failed", e);
+            }
+        }
         messageApi.addListener(target.id, messageListener)
                 .addOnSuccessListener(v -> {
+                    registeredNodeId = target.id;
                     connecting = false;
                     setConnected(true, "已连接手环：" + target.name);
                     checkWearAppInstalled(target);
                 })
                 .addOnFailureListener(e -> {
+                    Log.w(TAG, "addListener failed", e);
+                    if (allowSelfHeal && isAlreadyRegistered(e)) {
+                        // Stale registration: clear it and register again.
+                        try {
+                            messageApi.removeListener(target.id)
+                                    .addOnSuccessListener(v2 -> registerListener(target, false))
+                                    .addOnFailureListener(e2 -> registerListener(target, false));
+                        } catch (Exception e2) {
+                            registerListener(target, false);
+                        }
+                        return;
+                    }
                     connecting = false;
-                    setConnected(false, "注册消息监听失败：" + describe(e));
+                    setConnected(false, "注册消息监听失败：" + describe(e)
+                            + "，请再点一次「连接手环」");
                 });
+    }
+
+    private static boolean isAlreadyRegistered(Exception e) {
+        String msg = e.getMessage();
+        return msg != null && msg.contains("you have registered");
+    }
+
+    /** Unregister the message listener and clear connection state. */
+    public synchronized void disconnect() {
+        String old = registeredNodeId;
+        registeredNodeId = null;
+        connecting = false;
+        if (old != null && messageApi != null) {
+            try {
+                messageApi.removeListener(old);
+            } catch (Exception e) {
+                Log.w(TAG, "removeListener on disconnect failed", e);
+            }
+        }
+        setConnected(false, "已断开");
     }
 
     private void checkWearAppInstalled(Node target) {
