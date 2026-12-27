@@ -6,8 +6,8 @@
 
 | 文件 | 平台 | 说明 |
 |---|---|---|
-| `band-music-0.2.2.rpk` | 手环（Vela JS 快应用） | 歌单、播放、后台播放、接收传输 |
-| `band-music-phone-0.2.3.apk` | 手机（Android） | 选歌、分片传输到手环 |
+| `band-music-0.2.3.rpk` | 手环（Vela JS 快应用） | 歌单、播放、后台播放、接收传输 |
+| `band-music-phone-0.2.4.apk` | 手机（Android） | 选歌、分片传输到手环 |
 
 ## 功能
 
@@ -50,4 +50,4 @@
 
 ## 协议
 
-JSON 字符串消息，`app:"bandmusic", v:1`。手机→手环：`hello/query/begin/chunk/end/abort/delete`；手环→手机：`hello_ack/state/ack/done/nack`。分片原始 6144 字节 base64，逐片 CRC32 + ack，整文件 CRC32 校验，`.part` + meta 实现断点续传。详见 `band/README.md`。
+JSON 字符串消息，`app:"bandmusic", v:1`。手机→手环：`hello/query/begin/chunk/end/abort/delete`；手环→手机：`hello_ack/state/ack/done/nack`。分片原始 7680 字节 base64，4 片流水线窗口 + 逐片 CRC32/ack，整文件 CRC32 校验，`.part` + meta 实现断点续传。详见 `band/README.md`。

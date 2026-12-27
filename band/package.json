@@ -9,6 +9,6 @@
     "release": "aiot release",
     "watch": "aiot watch"
   },
-  "version": "0.2.2",
+  "version": "0.2.3",
   "versionName": null
 }

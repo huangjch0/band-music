@@ -157,7 +157,11 @@ export function writeBuffer(uri, buffer, append, cb0) {
           append: append,
           success: function () { cb(null) },
           fail: function (data, code) {
-            if (!isRetry) {
+            // Never placeholder-retry an append: if the first append
+            // actually landed but reported failure (lost callback),
+            // retrying appends the chunk twice and corrupts the
+            // .part file. The transfer layer length-checks on retry.
+            if (!isRetry && !append) {
               dirReady = false
               ensureDir(function () {
                 writePlaceholder(function () { attempt(true) })

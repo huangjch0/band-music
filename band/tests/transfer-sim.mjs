@@ -9,12 +9,13 @@ const read = f => fs.readFileSync(path.join(srcDir, f), 'utf8')
 fs.writeFileSync(path.join(tmp, 'codec.js'), read('codec.js'))
 fs.writeFileSync(path.join(tmp, 'library.js'),
   read('library.js').replace("from '@system.file'", "from './mock-file.js'")
-    .replace('var FILE_CB_TIMEOUT_MS = 4000', 'var FILE_CB_TIMEOUT_MS = 300'))
+    .replace('var FILE_CB_TIMEOUT_MS = 4000', 'var FILE_CB_TIMEOUT_MS = 2000'))
 fs.writeFileSync(path.join(tmp, 'player.js'),
   read('player.js').replace("from '@system.audio'", "from './mock-audio.js'"))
 fs.writeFileSync(path.join(tmp, 'transfer.js'),
   read('transfer.js').replace("from '@system.interconnect'", "from './mock-ic.js'")
-    .replace('}, 7000)', '}, 900)'))
+    .replace('begin: 25000, chunk: 25000, end: 240000, abort: 5000, other: 15000',
+    'begin: 900, chunk: 900, end: 5000, abort: 900, other: 900'))
 fs.writeFileSync(path.join(tmp, 'mock-audio.js'), 'export default {}\n')
 fs.writeFileSync(path.join(tmp, 'mock-ic.js'), `
 export const sent = []
@@ -25,6 +26,7 @@ export default { instance: () => connect }
 `)
 fs.writeFileSync(path.join(tmp, 'mock-file.js'), `
 export const files = new Map(); export const hang = { writeText:false }
+export const ctl = { writeDelayMs:0, failAppendAfterWrite:false }
 const ok=(o,v)=>setTimeout(()=>o.success&&o.success(v),1)
 const fail=(o,m,c)=>setTimeout(()=>o.fail&&o.fail(m,c||404),1)
 export default {
@@ -32,7 +34,10 @@ export default {
   writeText(o){ if(hang.writeText) return; files.set(o.uri, Buffer.from(o.text)); ok(o) },
   readText(o){ const b=files.get(o.uri); b?ok(o,{text:b.toString()}):fail(o,'not found') },
   writeArrayBuffer(o){ const b=Buffer.from(o.buffer);
-    files.set(o.uri, o.append&&files.has(o.uri)?Buffer.concat([files.get(o.uri),b]):b); ok(o) },
+    const doIt=()=>{ files.set(o.uri, o.append&&files.has(o.uri)?Buffer.concat([files.get(o.uri),b]):b);
+      if(ctl.failAppendAfterWrite && o.append){ ctl.failAppendAfterWrite=false; fail(o,'cb lost') }
+      else ok(o) };
+    if(ctl.writeDelayMs) setTimeout(doIt, ctl.writeDelayMs); else doIt() },
   readArrayBuffer(o){ const b=files.get(o.uri); if(!b) return fail(o,'nf');
     const s=b.subarray(o.position,o.position+o.length);
     ok(o,{buffer:s.buffer.slice(s.byteOffset,s.byteOffset+s.byteLength)}) },
@@ -89,4 +94,70 @@ mf.hang.writeText=false; ic.sent.length=0
 ic.connect.onmessage(JSON.stringify({app:'bandmusic',v:1,type:'query',reqId:'q1'}))
 const st=await waitFor(m=>m.type==='state'&&m.reqId==='q1','query after hang')
 check('queue alive after hang', Array.isArray(st.songs))
+// --- Timeout recovery: second begin after a wedged first attempt ---
+// (session from the hung begin above is still lying around; a fresh
+// begin for a new song must take over and ack, not go unanswered)
+async function sendBegin(id, data, chunkSize) {
+  const chunks = Math.ceil(data.length / chunkSize)
+  ic.connect.onmessage(JSON.stringify({app:'bandmusic',v:1,type:'begin',id,
+    title:'t',artist:'',album:'',ext:'mp3',size:data.length,chunks,
+    chunkSize,crc32:codec.crc32(new Uint8Array(data)),durationMs:1000}))
+  return chunks
+}
+async function sendChunk(id, data, chunkSize, seq) {
+  const part = data.subarray(seq*chunkSize,(seq+1)*chunkSize)
+  ic.connect.onmessage(JSON.stringify({app:'bandmusic',v:1,type:'chunk',id,seq,
+    data:part.toString('base64'),crc:codec.crc32(new Uint8Array(part))}))
+}
+const data2 = Buffer.alloc(20000); for(let i=0;i<data2.length;i++) data2[i]=(i*7)%253
+const id2='cafe0002-20000', cs2=7680
+ic.sent.length=0
+let chunks2 = await sendBegin(id2, data2, cs2)
+ack = await waitFor(m=>m.type==='ack'&&m.id===id2,'takeover begin ack')
+check('begin takeover after wedged session ack next=0', ack.next===0)
+await sendChunk(id2, data2, cs2, 0)
+ack = await waitFor(m=>m.type==='ack'&&m.id===id2&&m.next===1,'chunk0 ack')
+// Duplicate begin mid-transfer (phone retry / second attempt after
+// phone-side timeout): immediate re-ack of resume point.
+ic.sent.length=0
+await sendBegin(id2, data2, cs2)
+ack = await waitFor(m=>m.type==='ack'&&m.id===id2,'duplicate begin ack')
+check('duplicate begin re-acks resume next=1', ack.next===1)
+// Slow chunk write (600ms, watchdog scaled to 900ms) not mis-killed.
+mf.ctl.writeDelayMs = 600
+await sendChunk(id2, data2, cs2, 1)
+ack = await waitFor(m=>m.type==='ack'&&m.id===id2&&m.next===2,'slow chunk ack',3000)
+mf.ctl.writeDelayMs = 0
+check('slow chunk acked, no watchdog nack', ack.next===2 &&
+  !ic.sent.some(m=>m.type==='nack'&&m.id===id2))
+// Append that lands but reports failure: retry must not duplicate.
+mf.ctl.failAppendAfterWrite = true
+await sendChunk(id2, data2, cs2, 2)
+const wnack = await waitFor(m=>m.type==='nack'&&m.id===id2&&m.seq===2,'write nack')
+ic.sent.length=0
+await sendChunk(id2, data2, cs2, 2)
+ack = await waitFor(m=>m.type==='ack'&&m.id===id2&&m.next===3,'retry chunk ack')
+check('write-fail retry acked via length check', ack.next===3)
+ic.connect.onmessage(JSON.stringify({app:'bandmusic',v:1,type:'end',id:id2}))
+const done2 = await waitFor(m=>m.type==='done'&&m.id===id2,'done2')
+check('done ok + bytes match after recovery', done2.ok===true &&
+  mf.files.get('internal://files/music/'+id2+'.mp3').equals(data2))
+// Duplicate end replays done{ok}
+ic.sent.length=0
+ic.connect.onmessage(JSON.stringify({app:'bandmusic',v:1,type:'end',id:id2}))
+const done3 = await waitFor(m=>m.type==='done'&&m.id===id2,'dup end done')
+check('duplicate end replays done ok', done3.ok===true)
+// Abort resets session; next begin for same song resumes from part.
+const id3='cafe0003-20000'
+ic.sent.length=0
+await sendBegin(id3, data2, cs2)
+await waitFor(m=>m.type==='ack'&&m.id===id3&&m.next===0,'id3 begin')
+await sendChunk(id3, data2, cs2, 0)
+await waitFor(m=>m.type==='ack'&&m.id===id3&&m.next===1,'id3 chunk0')
+ic.connect.onmessage(JSON.stringify({app:'bandmusic',v:1,type:'abort',id:id3}))
+await sleep(50); ic.sent.length=0
+await sendBegin(id3, data2, cs2)
+ack = await waitFor(m=>m.type==='ack'&&m.id===id3,'id3 resume ack')
+check('begin after abort resumes next=1', ack.next===1)
+
 console.log(failures? failures+' FAILURES':'ALL PASS'); process.exit(failures?1:0)

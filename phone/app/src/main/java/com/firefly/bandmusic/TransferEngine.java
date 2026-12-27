@@ -16,10 +16,17 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Serial send engine implementing the phone side of {@link Protocol}:
- *  - queue is processed one song at a time, one chunk at a time
- *  - each chunk waits for ack{next}; 8 s timeout or nack -&gt; resend,
- *    up to {@link #MAX_ATTEMPTS} attempts per chunk
+ * Send engine implementing the phone side of {@link Protocol}:
+ *  - queue is processed one song at a time; chunks are pipelined with
+ *    a small window ({@link #WINDOW} in flight) so interconnect
+ *    round-trip latency does not serialise the whole transfer
+ *  - timeouts are progress-based, not whole-song: begin ack
+ *    {@link #BEGIN_TIMEOUT_MS}, chunk phase only fails after
+ *    {@link #MAX_STALLS} consecutive {@link #CHUNK_STALL_MS} windows
+ *    with no ack progress, end/done {@link #END_TIMEOUT_MS} (the band
+ *    re-reads and CRCs the whole file before replying)
+ *  - on failure an abort is sent so the band resets its session
+ *    (keeping .part for resume) instead of wedging the next begin
  *  - begin's ack{next} is the resume point, so an interrupted song continues
  *    where the band left off (ids are content-derived, see Protocol.songId)
  *  - progress / state changes are reported via {@link Callback}
@@ -27,8 +34,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public class TransferEngine implements BandTransport.Listener {
 
-    public static final long ACK_TIMEOUT_MS = 8000;
+    public static final long BEGIN_TIMEOUT_MS = 15000;
+    public static final long CHUNK_STALL_MS = 20000;
+    public static final long END_TIMEOUT_MS = 90000;
     public static final int MAX_ATTEMPTS = 5;
+    public static final int MAX_STALLS = 5;
+    public static final int WINDOW = 4;
 
     public interface Callback {
         void onSongUpdated(SongItem song);
@@ -181,7 +192,7 @@ public class TransferEngine implements BandTransport.Listener {
                 // nackSeq=0: a band nack for begin (invalid begin /
                 // meta write failed / handler timeout) must surface
                 // with its reason instead of looking like silence.
-                WaitResult r = waitFor(song.id, -1, 0, snap, ACK_TIMEOUT_MS);
+                WaitResult r = waitFor(song.id, -1, 0, snap, BEGIN_TIMEOUT_MS, true);
                 if (r.kind == WaitResult.Kind.ACK) {
                     seq = Math.min(r.next, chunks);
                 } else if (r.kind == WaitResult.Kind.DONE) {
@@ -199,56 +210,90 @@ public class TransferEngine implements BandTransport.Listener {
             song.progressPercent = seq * 100 / chunks;
             callback.onSongUpdated(song);
 
-            while (seq < chunks) {
+            // Pipelined chunk phase: keep up to WINDOW chunks in
+            // flight, advance on ack{next}. A stall window with no
+            // ack progress resends from the last acked seq (the band
+            // dedupes already-written chunks); progress resets the
+            // stall counter, so a slow-but-moving transfer is never
+            // declared dead.
+            int acked = seq;
+            int sent = seq;
+            int stalls = 0;
+            int lastLoggedPercent = song.progressPercent;
+            long transferStartMs = System.currentTimeMillis();
+            while (acked < chunks) {
                 if (abortRequested) {
                     song.status = SongItem.Status.ABORTED;
                     callback.onLog("已中止《" + song.title + "》（手环保留已传部分，可续传）");
                     callback.onSongUpdated(song);
                     return;
                 }
-                byte[] data = readChunk(song, seq);
-                String b64 = Base64.encodeToString(data, Base64.NO_WRAP);
-                long crc = Protocol.crc32(data, 0, data.length);
-                boolean acked = false;
-                for (int attempt = 1; attempt <= MAX_ATTEMPTS && !acked; attempt++) {
-                    Snapshot snap = snapshot();
-                    t.send(Protocol.chunk(song.id, seq, b64, crc));
-                    WaitResult r = waitFor(song.id, seq, seq, snap, ACK_TIMEOUT_MS);
-                    switch (r.kind) {
-                        case ACK:
-                            seq = Math.max(seq + 1, Math.min(r.next, chunks));
-                            acked = true;
-                            break;
-                        case DONE:
-                            finishFromDone(song, r);
-                            return;
-                        case NACK:
-                            callback.onLog("第 " + seq + " 片被拒（" + r.error
-                                    + "），重发 " + attempt + "/" + MAX_ATTEMPTS);
-                            break;
-                        default: // TIMEOUT
-                            callback.onLog("第 " + seq + " 片 ack 超时，重发 "
-                                    + attempt + "/" + MAX_ATTEMPTS);
-                            break;
-                    }
+                Snapshot snap = snapshot();
+                while (sent < Math.min(acked + WINDOW, chunks)) {
+                    byte[] data = readChunk(song, sent);
+                    String b64 = Base64.encodeToString(data, Base64.NO_WRAP);
+                    long crc = Protocol.crc32(data, 0, data.length);
+                    t.send(Protocol.chunk(song.id, sent, b64, crc));
+                    sent++;
                 }
-                if (!acked) {
-                    throw new IOException("第 " + seq + " 片重发 " + MAX_ATTEMPTS + " 次仍失败");
+                // nackSeq=-2: any nack for this song (expected-seq
+                // mismatches name a later seq when a chunk was lost).
+                WaitResult r = waitFor(song.id, acked, -2, snap, CHUNK_STALL_MS, false);
+                switch (r.kind) {
+                    case ACK:
+                        acked = Math.max(acked + 1, Math.min(r.next, chunks));
+                        sent = Math.max(sent, acked);
+                        stalls = 0;
+                        song.progressPercent = acked * 100 / chunks;
+                        callback.onSongUpdated(song);
+                        if (song.progressPercent >= lastLoggedPercent + 10) {
+                            lastLoggedPercent = song.progressPercent;
+                            long elapsed = Math.max(1,
+                                    (System.currentTimeMillis() - transferStartMs) / 1000);
+                            long doneBytes = (long) acked * Protocol.CHUNK_SIZE;
+                            callback.onLog("传输进度 " + song.progressPercent + "%（"
+                                    + SongItem.formatBytes(doneBytes) + "，约 "
+                                    + SongItem.formatBytes(doneBytes / elapsed) + "/s）");
+                        }
+                        break;
+                    case DONE:
+                        finishFromDone(song, r);
+                        return;
+                    case NACK:
+                        stalls++;
+                        callback.onLog("手环拒绝分片（" + r.error + "），从第 " + acked
+                                + " 片重发（停滞 " + stalls + "/" + MAX_STALLS + "）");
+                        sent = acked;
+                        break;
+                    default: // TIMEOUT: no ack progress in the window
+                        stalls++;
+                        callback.onLog("分片 ack 停滞，从第 " + acked + " 片重发（停滞 "
+                                + stalls + "/" + MAX_STALLS + "）");
+                        sent = acked;
+                        if (stalls >= 2 && t instanceof XiaomiWearTransport) {
+                            // Band app may have been backgrounded /
+                            // screen-off suspended mid-transfer.
+                            ((XiaomiWearTransport) t).launchWearApp();
+                        }
+                        break;
                 }
-                song.progressPercent = seq * 100 / chunks;
-                callback.onSongUpdated(song);
+                if (stalls > MAX_STALLS) {
+                    throw new IOException("第 " + acked + " 片多次无 ack 进展，传输停滞");
+                }
             }
 
-            // end -> done{ok,error}; resend end on timeout.
-            for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            // end -> done{ok,error}; the band re-reads + CRCs the
+            // whole file first, so this wait is long. Resend end on
+            // timeout (band replays done{ok} for a duplicate end).
+            for (int attempt = 1; attempt <= 3; attempt++) {
                 Snapshot snap = snapshot();
                 t.send(Protocol.end(song.id));
-                WaitResult r = waitFor(song.id, Integer.MAX_VALUE, -1, snap, ACK_TIMEOUT_MS);
+                WaitResult r = waitFor(song.id, Integer.MAX_VALUE, -1, snap, END_TIMEOUT_MS, true);
                 if (r.kind == WaitResult.Kind.DONE) {
                     finishFromDone(song, r);
                     return;
                 }
-                callback.onLog("end 无 done（第 " + attempt + "/" + MAX_ATTEMPTS + " 次）");
+                callback.onLog("end 无 done（第 " + attempt + "/3 次）");
             }
             throw new IOException("end 多次无响应，未收到 done");
         } catch (Exception e) {
@@ -256,6 +301,13 @@ public class TransferEngine implements BandTransport.Listener {
             song.error = e.getMessage() == null ? String.valueOf(e) : e.getMessage();
             callback.onLog("《" + song.title + "》失败：" + song.error);
             callback.onSongUpdated(song);
+            // Tell the band to reset its session (it keeps .part for
+            // resume). Without this the band stayed "receiving" and
+            // the next begin went unanswered.
+            if (!song.id.isEmpty()) {
+                try { sendControl(Protocol.abort(song.id), "abort(失败复位)"); }
+                catch (Exception ignored) {}
+            }
         } finally {
             current = null;
             query(); // refresh band song list / usedBytes (best effort)
@@ -385,13 +437,17 @@ public class TransferEngine implements BandTransport.Listener {
     }
 
     /**
-     * Wait for a fresh response for {@code id}: ack with next &gt; ackAfterSeq,
-     * nack for {@code nackSeq} (if &gt;= 0), or done. Snapshot must be taken
-     * before sending, so a fast reply is never missed and a stale one from a
-     * previous chunk is never mistaken for this chunk's ack.
+     * Wait for a response for {@code id}: ack with next &gt; ackAfterSeq,
+     * nack for {@code nackSeq} (&gt;= 0 exact seq, -2 any seq, -1 none),
+     * or done. Snapshot must be taken before sending, so a fast reply
+     * is never missed. {@code ackNeedsFresh} requires the ack to have
+     * arrived after the snapshot (begin/end, where a stale ack from a
+     * previous attempt of the same song must not count); in the chunk
+     * phase the current ack state is authoritative and monotonic, so
+     * an ack that landed just before the snapshot still counts.
      */
     private WaitResult waitFor(String id, int ackAfterSeq, int nackSeq,
-                               Snapshot snap, long timeoutMs) {
+                               Snapshot snap, long timeoutMs, boolean ackNeedsFresh) {
         WaitResult r = new WaitResult();
         long deadline = System.currentTimeMillis() + timeoutMs;
         synchronized (lock) {
@@ -402,13 +458,15 @@ public class TransferEngine implements BandTransport.Listener {
                     r.error = doneError == null ? "" : doneError;
                     return r;
                 }
-                if (nackSeq >= 0 && nackVersion > snap.nack
-                        && id.equals(nackId) && nackSeq == this.nackSeq) {
+                if (nackSeq != -1 && nackVersion > snap.nack
+                        && id.equals(nackId)
+                        && (nackSeq == -2 || nackSeq == this.nackSeq)) {
                     r.kind = WaitResult.Kind.NACK;
                     r.error = nackError == null ? "" : nackError;
                     return r;
                 }
-                if (ackVersion > snap.ack && id.equals(ackId) && ackNext > ackAfterSeq) {
+                if (id.equals(ackId) && ackNext > ackAfterSeq
+                        && (!ackNeedsFresh || ackVersion > snap.ack)) {
                     r.kind = WaitResult.Kind.ACK;
                     r.next = ackNext;
                     return r;

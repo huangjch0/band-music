@@ -6,7 +6,7 @@
 //   {type:"hello"}
 //   {type:"query", reqId}
 //   {type:"begin", id,title,artist,album,ext,size,chunks,chunkSize,crc32,durationMs}
-//   {type:"chunk", id, seq, data(base64 of <=6144 raw bytes), crc(chunk crc32)}
+//   {type:"chunk", id, seq, data(base64 of <=7680 raw bytes), crc(chunk crc32)}
 //   {type:"end", id}
 //   {type:"abort", id}
 //   {type:"delete", id}
@@ -38,8 +38,18 @@ import * as player from './player.js'
 
 var APP_TAG = 'bandmusic'
 var PROTOCOL_V = 1
-var DEFAULT_CHUNK_SIZE = 6144
-var VERIFY_READ_SIZE = 32768
+var DEFAULT_CHUNK_SIZE = 7680
+var VERIFY_READ_SIZE = 65536
+// Per-type handler watchdog. The old flat 7 s fired during perfectly
+// healthy work: begin chains several file ops, and end re-reads +
+// CRCs the whole song (minutes on band flash for a multi-MB file),
+// so the phone was told "timeout" mid-transfer and every retry
+// then queued behind the still-running handler. File callbacks
+// themselves are guarded at 4 s in library.js, so these only catch
+// a handler that is truly wedged.
+var HANDLER_TIMEOUT_MS = {
+  begin: 25000, chunk: 25000, end: 240000, abort: 5000, other: 15000
+}
 
 var connect = null
 var listeners = []
@@ -55,6 +65,14 @@ var state = {
 
 // Active transfer session (one at a time).
 var session = null   // {id,title,artist,album,ext,size,chunks,chunkSize,crc32,durationMs,nextSeq,receivedBytes}
+// Last completed transfer, so a duplicate end (phone resent it while
+// we were still verifying) replays done{ok} instead of the misleading
+// "no active transfer".
+var lastDone = null  // {id, ok}
+// Seq whose append write reported an error: the write may still have
+// landed (lost callback), so the retry must length-check the .part
+// file before appending again or the chunk would be duplicated.
+var lastWriteFailSeq = -1
 
 export function getState() { return state }
 
@@ -234,6 +252,27 @@ function handleBegin(msg, done) {
     nextSeq: 0,
     receivedBytes: 0
   }
+  // Takeover semantics: a begin ALWAYS wins over whatever session is
+  // lying around. The reported failure mode was exactly this: the
+  // first transfer timed out on the phone, the band session stayed
+  // "receiving" forever, and every later begin went unanswered.
+  if (session && session.id === id && session.size === size &&
+      session.crc32 === wholeCrc && session.chunkSize === chunkSize &&
+      session.ext === ext) {
+    // Duplicate begin for the live session (phone retry after a lost
+    // ack, or a second attempt after a phone-side timeout): re-ack
+    // the resume point immediately, no file ops needed.
+    send({ type: 'ack', id: id, next: session.nextSeq })
+    done()
+    return
+  }
+  if (session) {
+    // Different song (or same song, different parameters): drop the
+    // old session. Its .part/.meta stay on disk for a later resume.
+    session = null
+    lastWriteFailSeq = -1
+    updateReceiving()
+  }
   ensureDir(function () {
     readText(metaUri(id), function (metaErr, metaText) {
       var meta = null
@@ -315,21 +354,55 @@ function handleChunk(msg, done) {
     done()
     return
   }
-  writeBuffer(partUri(session.id, session.ext), bytes, seq !== 0, function (err) {
-    if (err) {
-      send({
-        type: 'nack', id: id, seq: seq,
-        error: 'write failed: ' + (err.message || err.code)
-      })
+  var doWrite = function () {
+    writeBuffer(partUri(session.id, session.ext), bytes, seq !== 0, function (err) {
+      if (err) {
+        // The append may have landed despite the error (lost file
+        // callback); remember the seq so the phone's retry
+        // length-checks instead of appending a duplicate.
+        lastWriteFailSeq = seq
+        send({
+          type: 'nack', id: id, seq: seq,
+          error: 'write failed: ' + (err.message || err.code)
+        })
+        done()
+        return
+      }
+      lastWriteFailSeq = -1
+      session.receivedBytes += bytes.length
+      session.nextSeq = seq + 1
+      updateReceiving()
+      send({ type: 'ack', id: id, next: session.nextSeq })
       done()
-      return
-    }
-    session.receivedBytes += bytes.length
-    session.nextSeq = seq + 1
-    updateReceiving()
-    send({ type: 'ack', id: id, next: session.nextSeq })
-    done()
-  })
+    })
+  }
+  if (seq === lastWriteFailSeq && seq !== 0) {
+    fileInfo(partUri(session.id, session.ext), function (infoErr, info) {
+      var partLen = (!infoErr && info && typeof info.length === 'number')
+        ? info.length : -1
+      if (partLen === seq * session.chunkSize + bytes.length) {
+        // Previous append actually landed: ack without rewriting.
+        lastWriteFailSeq = -1
+        session.receivedBytes += bytes.length
+        session.nextSeq = seq + 1
+        updateReceiving()
+        send({ type: 'ack', id: id, next: session.nextSeq })
+        done()
+        return
+      }
+      if (partLen !== seq * session.chunkSize) {
+        send({
+          type: 'nack', id: id, seq: seq,
+          error: 'part length ' + partLen + ' != ' + (seq * session.chunkSize)
+        })
+        done()
+        return
+      }
+      doWrite()
+    })
+    return
+  }
+  doWrite()
 }
 
 function verifyPart(sess, cb) {
@@ -371,7 +444,13 @@ function verifyPart(sess, cb) {
 function handleEnd(msg, done) {
   var id = String(msg.id || '')
   if (!session || session.id !== id) {
-    send({ type: 'done', id: id, ok: false, error: 'no active transfer' })
+    if (lastDone && lastDone.id === id && lastDone.ok) {
+      // Duplicate end after we already finished (phone resent it
+      // while verification was still running).
+      send({ type: 'done', id: id, ok: true })
+    } else {
+      send({ type: 'done', id: id, ok: false, error: 'no active transfer' })
+    }
     done()
     return
   }
@@ -428,6 +507,8 @@ function handleEnd(msg, done) {
             if (!replaced) songs.push(entry)
             saveIndex(songs, function (saveErr, clean) {
               session = null
+              lastWriteFailSeq = -1
+              if (!saveErr) lastDone = { id: sess.id, ok: true }
               updateReceiving()
               player.setSongs(clean)
               emit('library')
@@ -452,6 +533,7 @@ function handleAbort(msg, done) {
   // Keep .part + meta on disk so a later begin can resume.
   if (session && session.id === String(msg.id || '')) {
     session = null
+    lastWriteFailSeq = -1
     updateReceiving()
   }
   done()
@@ -514,16 +596,19 @@ function pumpQueue() {
   if (!msg) return
   processing = true
   var finished = false
+  var timeoutMs = HANDLER_TIMEOUT_MS[msg.type] || HANDLER_TIMEOUT_MS.other
   var watchdog = setTimeout(function () {
     // A handler whose file callback never fired must not wedge the
     // queue (that is exactly how begin retries all went unanswered).
     // Report the failure to the phone and move on; a late ack from
     // the original handler is harmless (phone dedupes by seq).
+    // Timeouts are per type (see HANDLER_TIMEOUT_MS): a flat short
+    // watchdog misfired on slow-but-healthy begin/end work.
     state.lastError = '处理 ' + msg.type + ' 超时'
     emit('error')
     replyError(msg, 'band handler timeout: ' + msg.type)
     done()
-  }, 7000)
+  }, timeoutMs)
   var done = function () {
     if (finished) return
     finished = true
@@ -570,6 +655,19 @@ function onRawMessage(data) {
   emit('diag')
   // Tolerate a missing app tag, reject a mismatched one.
   if (msg.app !== undefined && msg.app !== APP_TAG) return
+  if (msg.type === 'begin' || msg.type === 'abort') {
+    // A new begin/abort supersedes everything still queued from the
+    // previous attempt: stale chunks/ends would otherwise be
+    // processed first (each doing file work) while the phone's
+    // begin retries pile up behind them and time out unanswered.
+    // Duplicate queued begins for the same song are superseded too.
+    queue = queue.filter(function (q) {
+      if (q.type === 'chunk' || q.type === 'end') return false
+      if (msg.type === 'begin' && q.type === 'begin' &&
+          String(q.id || '') === String(msg.id || '')) return false
+      return true
+    })
+  }
   queue.push(msg)
   pumpQueue()
 }

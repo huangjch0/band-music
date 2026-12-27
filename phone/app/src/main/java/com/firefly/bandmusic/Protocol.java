@@ -38,8 +38,13 @@ import java.util.zip.CRC32;
 public final class Protocol {
     public static final String APP = "bandmusic";
     public static final int VERSION = 1;
-    /** Raw bytes per chunk before base64 (~8 KiB on the wire). */
-    public static final int CHUNK_SIZE = 6144;
+    /**
+     * Raw bytes per chunk before base64. 7680 raw -&gt; 10240 base64 chars,
+     * ~10.4 KiB JSON on the wire, inside the ~12 KiB interconnect
+     * single-message budget with headroom. (Was 6144; fewer, larger
+     * chunks = fewer ack round trips on a slow link.)
+     */
+    public static final int CHUNK_SIZE = 7680;
 
     private Protocol() {}
 
