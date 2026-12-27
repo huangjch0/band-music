@@ -15,6 +15,25 @@ Band 10 Pro 快应用包根据 Canopus 文档为 `/data/app/`，故先发探针�
 |---|---|---|
 | `probe/` | `000000000041` | 探针：打开自动探测，分页显示，点按翻页，拍照反馈 |
 | `carrier/` | `000000000042` | 载歌模板：手机端填 CONFIG + 打包歌曲资源后安装，打开自动释放 |
+| `cleanup/` | `000000000043` | 清理：删除全部中间产物（见下） |
+
+### 清理表盘 `cleanup/main.lua`
+
+产物 `release/bandmusic-cleanup.bin`。用 minstall/手机直装后切到该表盘：
+清单分页点按翻完 → 点按武装 → 再点按确认删除 → 逐项显示
+已删除/不存在/失败并汇总。删除范围（路径依据项目代码）：
+
+- `/data/canopus`（Canopus 框架/模块数据，官方安装器清理同此命令）
+- `/data/canopus_btaudio_peer.bin/.tmp`、`/data/canopus_btaudio_volume.bin/.tmp`
+  （耳机配对/音量，native peer_store/volume_store）
+- `/data/app/com.firefly.bandmusic`、
+  `/data/quickapp/app/com.firefly.bandmusic`（快应用数据候选路径）
+- `/data/bandmusic`（音乐候选目录）、探针/安装器临时文件
+
+不删系统与其他应用数据。表盘本体（安装器 31/32、探针 41、载歌 42、
+清理 43）运行时不删自己：删完在表盘管理手动移除，应用列表卸载
+BandMusic 与 Canopus 管理器/耳机应用（若有），最后重启手环确认
+耳机模块不再激活。真机未验证。
 
 package-id 为 12 位数字，表盘在手环上以此区分；两个 id 专用于本项目，
 不要与其它表盘复用（同 id 会互相覆盖）。
