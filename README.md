@@ -6,8 +6,8 @@
 
 | 文件 | 平台 | 说明 |
 |---|---|---|
-| `band-music-0.2.1.rpk` | 手环（Vela JS 快应用） | 歌单、播放、后台播放、接收传输 |
-| `band-music-phone-0.2.2.apk` | 手机（Android） | 选歌、分片传输到手环 |
+| `band-music-0.2.2.rpk` | 手环（Vela JS 快应用） | 歌单、播放、后台播放、接收传输 |
+| `band-music-phone-0.2.3.apk` | 手机（Android） | 选歌、分片传输到手环 |
 
 ## 功能
 

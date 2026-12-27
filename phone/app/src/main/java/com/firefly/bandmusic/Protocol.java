@@ -70,6 +70,10 @@ public final class Protocol {
         return o;
     }
 
+    public static String ping(String reqId) throws JSONException {
+        return base("ping").put("reqId", reqId).toString();
+    }
+
     public static String hello() {
         return base("hello").toString();
     }

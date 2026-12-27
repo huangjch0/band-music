@@ -73,6 +73,16 @@ public class TransferEngine implements BandTransport.Listener {
 
     public void hello() { sendControl(Protocol.hello(), "hello"); }
 
+    public void ping() {
+        try {
+            String reqId = "p" + reqCounter.incrementAndGet();
+            callback.onLog("发送 ping " + reqId + "（手环应回 pong，手环诊断行收条数+1）");
+            sendControl(Protocol.ping(reqId), "ping");
+        } catch (Exception e) {
+            callback.onLog("ping 构造失败: " + e.getMessage());
+        }
+    }
+
     public void query() {
         try {
             sendControl(Protocol.query("q" + reqCounter.incrementAndGet()), "query");
@@ -159,6 +169,10 @@ public class TransferEngine implements BandTransport.Listener {
             callback.onLog("开始传输《" + song.title + "》"
                     + SongItem.formatBytes(song.size) + "，" + chunks + " 片");
 
+            if (t instanceof XiaomiWearTransport) {
+                ((XiaomiWearTransport) t).launchWearApp();
+                try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+            }
             // begin -> ack{next} gives the resume point (or done if complete).
             int seq = -1;
             for (int attempt = 1; attempt <= MAX_ATTEMPTS && seq < 0; attempt++) {
@@ -298,6 +312,11 @@ public class TransferEngine implements BandTransport.Listener {
         }
         String type = msg.optString("type");
         switch (type) {
+            case "pong":
+                callback.onLog("收到 pong reqId=" + msg.optString("reqId")
+                        + " 手环已收消息数=" + msg.optInt("msgCount", -1)
+                        + " ✓ 双向通道通");
+                break;
             case "hello_ack":
             case "state":
                 callback.onBandState(Protocol.parseBandSongs(msg),

@@ -48,6 +48,7 @@ var processing = false
 
 var state = {
   connected: false,
+  diag: { msgCount: 0, lastType: '', sendOk: 0, sendFail: 0, readyState: -1, diagnosis: -1 },
   receiving: null,   // {id,title,size,receivedBytes,percent}
   lastError: ''
 }
@@ -87,7 +88,7 @@ function send(obj) {
     try {
       connect.send({
         data: payload,
-        success: function () {},
+        success: function () { state.diag.sendOk++; emit('diag') },
         fail: function (data, code) {
           if (!triedString) {
             triedString = true
@@ -96,6 +97,7 @@ function send(obj) {
             attempt(text)
             return
           }
+          state.diag.sendFail++; emit('diag')
           state.lastError = '发送失败（连接已断开？）' +
             (code !== undefined ? ' code=' + code : '')
           emit('error')
@@ -482,6 +484,7 @@ function handleDelete(msg, done) {
 
 function processMessage(msg, done) {
   switch (msg.type) {
+    case 'ping': send({ type: 'pong', reqId: msg.reqId, msgCount: state.diag.msgCount }); done(); break
     case 'hello': handleHello(msg, done); break
     case 'query': handleQuery(msg, done); break
     case 'begin': handleBegin(msg, done); break
@@ -562,6 +565,9 @@ function onRawMessage(data) {
     }
   }
   if (!msg || typeof msg !== 'object' || !msg.type) return
+  state.diag.msgCount++
+  state.diag.lastType = msg.type
+  emit('diag')
   // Tolerate a missing app tag, reject a mismatched one.
   if (msg.app !== undefined && msg.app !== APP_TAG) return
   queue.push(msg)
@@ -597,9 +603,21 @@ export function init() {
     connect.getReadyState({
       success: function (data) {
         state.connected = !!(data && data.status === 1)
+        state.diag.readyState = data ? data.status : -1
         emit('connection')
       },
       fail: function () { /* keep previous state */ }
+    })
+  } catch (e) { /* ignore */ }
+  try {
+    if (connect.diagnosis) connect.diagnosis({
+      timeout: 8000,
+      success: function (data) {
+        state.diag.diagnosis = data ? data.status : -1
+        state.connected = state.diag.diagnosis === 0
+        emit('diag'); emit('connection')
+      },
+      fail: function () { state.diag.diagnosis = 1000; emit('diag') }
     })
   } catch (e) { /* ignore */ }
   ensureDir(function () {})

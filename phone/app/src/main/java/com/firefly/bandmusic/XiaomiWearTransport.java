@@ -47,8 +47,20 @@ public class XiaomiWearTransport implements BandTransport {
     private MessageApi messageApi;
     /** Node id the message listener is currently registered for, or null. */
     private volatile String registeredNodeId;
+    private volatile java.util.function.Consumer<String> diag;
+    public void setDiagListener(java.util.function.Consumer<String> d) { diag = d; }
+    private void diag(String s) {
+        Log.i(TAG, s);
+        java.util.function.Consumer<String> d = diag;
+        if (d != null) d.accept(s);
+    }
 
     private final OnMessageReceivedListener messageListener = (nodeId, message) -> {
+        if (message != null) {
+            String raw = new String(message, StandardCharsets.UTF_8);
+            diag("收到手环原始消息 " + message.length + "B: "
+                    + (raw.length() > 160 ? raw.substring(0, 160) + "…" : raw));
+        }
         Listener l = listener;
         if (l != null && message != null) {
             l.onMessage(new String(message, StandardCharsets.UTF_8));
@@ -204,12 +216,36 @@ public class XiaomiWearTransport implements BandTransport {
     private void checkWearAppInstalled(Node target) {
         Wearable.getNodeApi(context).isWearAppInstalled(target.id)
                 .addOnSuccessListener(installed -> {
+                    diag("isWearAppInstalled=" + installed);
                     if (!Boolean.TRUE.equals(installed)) {
                         notifyState(true, "已连接手环，但未检测到手环端 BandMusic，"
-                                + "请先安装 .rpk 并在手环上打开");
+                                + "请先一键安装到手环");
+                    } else {
+                        launchWearApp(target);
                     }
                 })
-                .addOnFailureListener(e -> Log.w(TAG, "isWearAppInstalled failed", e));
+                .addOnFailureListener(e -> {
+                    diag("isWearAppInstalled 失败: " + describe(e));
+                    launchWearApp(target);
+                });
+    }
+
+    /** Bring the band quick-app to foreground: interconnect messages are
+     *  only delivered while it runs (community-verified on real hardware). */
+    public void launchWearApp() {
+        Node t = node;
+        if (t != null) launchWearApp(t);
+    }
+
+    private void launchWearApp(Node target) {
+        try {
+            Wearable.getNodeApi(context).launchWearApp(target.id, "")
+                    .addOnSuccessListener(v -> diag("launchWearApp 成功，手环应用已拉起"))
+                    .addOnFailureListener(e -> diag("launchWearApp 失败: " + describe(e)
+                            + "（请手动在手环上打开 BandMusic 并保持前台）"));
+        } catch (Exception e) {
+            diag("launchWearApp 异常: " + describe(e));
+        }
     }
 
     @Override
@@ -219,9 +255,16 @@ public class XiaomiWearTransport implements BandTransport {
         if (!connected || target == null || api == null) {
             throw new IllegalStateException(NOT_CONNECTED_MESSAGE);
         }
-        api.sendMessage(target.id, json.getBytes(StandardCharsets.UTF_8))
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        String type = "?";
+        try { type = new org.json.JSONObject(json).optString("type", "?"); }
+        catch (Exception ignored) {}
+        final String t = type;
+        diag("sendMessage " + t + " " + bytes.length + "B -> node " + target.name);
+        api.sendMessage(target.id, bytes)
+                .addOnSuccessListener(v -> diag("sendMessage " + t + " SDK 回调成功"))
                 .addOnFailureListener(e -> {
-                    Log.w(TAG, "sendMessage failed", e);
+                    diag("sendMessage " + t + " 失败: " + describe(e));
                     setConnected(false, "发送失败：" + describe(e));
                 });
     }

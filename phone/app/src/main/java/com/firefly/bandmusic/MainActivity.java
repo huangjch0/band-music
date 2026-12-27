@@ -69,6 +69,7 @@ public class MainActivity extends Activity implements TransferEngine.Callback {
         super.onCreate(savedInstanceState);
         engine = new TransferEngine(this, this);
         xiaomiTransport = new XiaomiWearTransport(this);
+        xiaomiTransport.setDiagListener(this::log);
         setContentView(buildUi());
         engine.setTransport(xiaomiTransport);
         refreshBanner();
@@ -125,6 +126,10 @@ public class MainActivity extends Activity implements TransferEngine.Callback {
             engine.hello(); engine.query();
         }));
         row1.addView(button("开始传输", v -> startTransfer(false)));
+        row1.addView(button("ping自检", v -> {
+            if (engine.transport() == xiaomiTransport) xiaomiTransport.launchWearApp();
+            engine.ping();
+        }));
         root.addView(row1);
 
         LinearLayout row2 = buttonRow();
@@ -318,7 +323,8 @@ public class MainActivity extends Activity implements TransferEngine.Callback {
             // Still enqueue: engine marks each song FAILED with the reason,
             // and「重试失败」can resend once a channel exists.
         }
-        log("开始串行传输 " + todo.size() + " 首…");
+        if (engine.transport() == xiaomiTransport) xiaomiTransport.launchWearApp();
+        log("开始串行传输 " + todo.size() + " 首…（已拉起手环应用，请保持手环 BandMusic 前台）");
         refreshQueue();
         engine.enqueue(todo);
     }

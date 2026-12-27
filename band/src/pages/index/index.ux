@@ -13,6 +13,7 @@
     <div class="list-view" if="{{showListView}}">
       <text class="app-title">本地音乐</text>
       <text class="app-subtitle">{{countText}} · {{totalText}} · {{connectedText}}</text>
+      <text class="diag-text">{{diagText}}</text>
       <text class="headset-entry" onclick="openHeadset">🎧 蓝牙耳机</text>
 
       <div class="empty" if="{{showEmpty}}">
@@ -138,6 +139,7 @@ export default {
     countText: '0 首',
     totalText: '0 B',
     connectedText: '手机未连接',
+    diagText: '诊断：收0条',
     hasCurrent: false,
     currentTitle: '',
     currentArtist: '',
@@ -169,7 +171,7 @@ export default {
     var self = this
     player.init()
     transfer.init()
-    headset.init()
+    try { headset.init() } catch (e) { /* degrade */ }
     if (unsubPlayer) unsubPlayer()
     if (unsubTransfer) unsubTransfer()
     if (unsubHeadset) unsubHeadset()
@@ -265,6 +267,10 @@ export default {
   syncTransfer(kind) {
     var state = transfer.getState()
     this.connectedText = state.connected ? '手机已连接' : '手机未连接'
+    var d = state.diag || {}
+    this.diagText = '诊断：收' + (d.msgCount || 0) + '条 最后' + (d.lastType || '-') +
+      ' 发成' + (d.sendOk || 0) + '/败' + (d.sendFail || 0) +
+      ' 状态' + d.readyState + ' 诊断' + d.diagnosis
     if (state.receiving) {
       this.receivingActive = true
       this.receivingTitle = state.receiving.title
@@ -472,6 +478,11 @@ export default {
   font-size: 20px;
   color: #9aa3af;
   margin-top: 4px;
+}
+.diag-text {
+  font-size: 17px;
+  color: #ffb74d;
+  margin-top: 2px;
 }
 .hint {
   font-size: 18px;

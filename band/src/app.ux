@@ -14,8 +14,8 @@ import { ensureDir, loadIndex } from './utils/library.js'
 
 export default {
   onCreate() {
-    player.init()
-    transfer.init()
+    try { transfer.init() } catch (e) { /* diag page shows state */ }
+    try { player.init() } catch (e) { /* ignore */ }
     ensureDir(function () {
       loadIndex(function (err, songs) {
         player.setSongs(songs)
