@@ -19,6 +19,15 @@
   `requestPermission(DEVICE_MANAGER, NOTIFY)` 授权 → `addListener` 收
   ack/进度 → `sendMessage(nodeId, json UTF-8 bytes)` 分片发送；服务断开
   自动重连。前提：小米运动健康已绑定手环、两端同包名同签名。
+- ✅ **一键安装到手环（直装，绕开第三方工具）**：主界面「一键安装到手环」进入
+  分步引导——选已配对手环 → 填密钥（剪贴板粘贴/手动输入，Keystore 加密保存，
+  引导文案说明从小米运动健康导出日志找 `encryptKey`）→ 依次经经典蓝牙 SPP
+  直连上传框架安装器表盘、耳机功能组件安装器表盘、BandMusic rpk，中间提示
+  在手环点 Run / 切表盘自动安装 / 启用组件。协议移植自 minstall
+  （`src-tauri/src/protocol/`，方案见 `../docs/no-astrobox-install.md`）：
+  V1 Hello、SESSION_CONFIG、AuthKey HMAC 握手、加密 WearPacket
+  PREPARE + MASS 分片（表盘 data_type=16、rpk=64，逐批等 ACK，
+  InstallResult 未推时查已装列表兜底）。**尚未真机验证**（见下）。
 - ❌ **转码未实现**：MP3/AAC/M4A 直传；FLAC/WAV/OGG 等会被标记为不支持，
   码率 >320 kbps 会警告。MediaCodec 转 AAC 管线（解码→PCM→AAC 编码→
   muxer，含采样率/声道转换与各厂商 codec 差异）成本高，当前只留了禁用
@@ -132,5 +141,41 @@ phone/
             ├── BandTransport.java         # 通道接口
             ├── XiaomiWearTransport.java   # 官方 SDK 通道（已接入）
             ├── LoopbackTransport.java     # 模拟手环（协议自测）
-            └── AudioTranscoder.java       # 转码占位（未实现）
+            ├── AudioTranscoder.java       # 转码占位（未实现）
+            └── install/
+                ├── InstallActivity.java   # 一键安装分步引导 UI
+                ├── WearProtocol.java      # 直装协议纯 Java 移植（帧/加密/WearPacket/MASS）
+                ├── WearInstaller.java     # 认证握手 + 表盘/快应用上传状态机
+                └── AuthkeyStore.java      # 密钥剪贴板 + Keystore 加密保存
 ```
+
+## 一键安装：资产与自测
+
+待装文件放 `app/src/main/assets/install/`，构建时打进 APK：
+
+| 文件 | 内容 | 当前状态 |
+|---|---|---|
+| `framework-installer.bin` | 框架安装器表盘（打包好的小米表盘 .bin） | ✅ 已放入真实安装器表盘 |
+| `bluetooth-module-installer.bin` | 耳机功能组件安装器表盘 .bin | ✅ 已放入真实安装器表盘 |
+| `bandmusic.rpk` | BandMusic 手环端应用 | ✅ 现为 `release/band-music-0.2.0.rpk` 副本 |
+
+两个 .bin 为固件 3.101.043 的真实安装器表盘（构建与打包见 ../docs/no-astrobox-install.md），
+不入库（.gitignore），构建前从 release/ 复制到 assets/install/。
+
+协议层是纯 Java（`install/WearProtocol.java` + `WearInstaller.java`），
+用 minstall `encoding.rs`/`quickapp.rs` 的 golden 向量对拍（JVM 自测，33 项）：
+
+```bash
+javac -encoding UTF-8 -d /tmp/bm-selftest \
+    app/src/main/java/com/firefly/bandmusic/install/WearProtocol.java \
+    selftest/com/firefly/bandmusic/install/WearProtocolSelfTest.java
+java -cp /tmp/bm-selftest com.firefly.bandmusic.install.WearProtocolSelfTest
+```
+
+AES-128-CCM（仅认证握手用）基于 AES/ECB 手写，不依赖 Android 上
+`AES/CCM` 的可用性，已对 golden 向量。
+
+未真机验证：SPP 建连与占用冲突（小米运动健康占连接时需先退出，未做
+解除配对顶掉）、认证握手全程、两个安装器表盘的传输与手环侧点按流程、
+InstallResult/列表兜底、rpk 直装。协议字节层已与 minstall golden 对齐，
+但真机时序/固件差异只能上机确认。

@@ -134,6 +134,12 @@ public class MainActivity extends Activity implements TransferEngine.Callback {
         row2.addView(button("清空队列", v -> clearQueue()));
         root.addView(row2);
 
+        LinearLayout rowInstall = buttonRow();
+        rowInstall.addView(button("一键安装到手环（首次使用点这里）", v ->
+                startActivity(new Intent(this,
+                        com.firefly.bandmusic.install.InstallActivity.class))));
+        root.addView(rowInstall);
+
         Switch transcodeSwitch = new Switch(this);
         transcodeSwitch.setText("转码为 AAC（未实现：MediaCodec 管线待开发，非 MP3/AAC/M4A 将被标记不支持）");
         transcodeSwitch.setTextColor(MUTED);

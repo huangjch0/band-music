@@ -1,8 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- No storage permission: music files are picked via SAF
-         (ACTION_OPEN_DOCUMENT), which grants per-file access. -->
+    <!-- Music files are picked via SAF, so no storage permission.
+         Bluetooth is only for the direct-to-band install flow
+         (classic SPP to an already-bonded band; no scanning). -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+
     <application
         android:label="BandMusic 手环音乐"
         android:theme="@android:style/Theme.Material.NoActionBar"
@@ -17,5 +25,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".install.InstallActivity"
+            android:exported="false"
+            android:label="一键安装到手环"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
     </application>
 </manifest>

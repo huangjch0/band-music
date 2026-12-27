@@ -13,7 +13,7 @@
     <div class="list-view" if="{{showListView}}">
       <text class="app-title">本地音乐</text>
       <text class="app-subtitle">{{countText}} · {{totalText}} · {{connectedText}}</text>
-      <text class="headset-entry" onclick="openHeadset">🎧 蓝牙耳机连接说明</text>
+      <text class="headset-entry" onclick="openHeadset">🎧 蓝牙耳机</text>
 
       <div class="empty" if="{{showEmpty}}">
         <text class="empty-title">暂无歌曲</text>
@@ -66,21 +66,35 @@
         <text class="volume-text">{{volumeText}}</text>
         <text class="ctrl-btn small-btn" onclick="onVolumeUp">音量+</text>
       </div>
-      <text class="hint player-hint">耳机按键可控制播放/暂停；未连接时先打开桌面「耳机」应用连接（见歌单页耳机说明）</text>
+      <text class="hint player-hint">耳机按键可控制播放/暂停；未连接时在歌单页「蓝牙耳机」里扫描连接</text>
     </div>
 
-    <!-- ===== Headset guide view ===== -->
+    <!-- ===== Headset view ===== -->
     <div class="headset-view" if="{{showHeadsetView}}">
       <text class="back-btn" onclick="backToList">‹ 歌单</text>
       <text class="headset-title">蓝牙耳机</text>
-      <scroll class="headset-scroll" scroll-y="true">
-        <text class="headset-text">手环系统本身不支持连接蓝牙耳机，需要先安装 Canopus 蓝牙音频模块（固件 3.101.043 已适配）。</text>
-        <text class="headset-step">1. 手机用 AstroBox 安装 Canopus 管理器并激活（重启后需重新激活）</text>
-        <text class="headset-step">2. 在 AstroBox 资源里安装「蓝牙音频扩展」模块，重启手环后再次激活 Canopus</text>
-        <text class="headset-step">3. 打开手环桌面新增的「耳机」应用，耳机进配对模式，点「搜索耳机」并点按连接</text>
-        <text class="headset-step">4. 显示「已连接」后回到本应用播放；以后耳机开机，在「耳机」应用点「连接上次耳机」即可</text>
-        <text class="headset-text">连不上时：确认固件为 3.101.043、模块已激活、耳机在配对模式；配对记录不一致时在「耳机」应用点「重新配对」。</text>
-        <text class="headset-text">说明：耳机连接由模块的「耳机」应用管理，本应用无法直接扫描或显示耳机状态；播放音频是否经模块输出到耳机需真机确认。</text>
+      <text class="headset-status">{{headsetStatusText}}</text>
+
+      <div class="headset-actions" if="{{headsetAvailable}}">
+        <text class="ctrl-btn headset-btn" onclick="onHeadsetScan">{{headsetScanLabel}}</text>
+        <text class="ctrl-btn headset-btn" if="{{headsetHasLast}}" onclick="onHeadsetReconnect">连接上次耳机</text>
+        <text class="ctrl-btn headset-btn" if="{{headsetConnected}}" onclick="onHeadsetDisconnect">断开连接</text>
+      </div>
+
+      <list class="headset-list" if="{{headsetShowDevices}}">
+        <list-item type="device" class="song-item" for="{{headsetDevices}}" onclick="onHeadsetDeviceTap($idx)">
+          <div class="song-main">
+            <text class="song-title">{{ $item.name }}</text>
+            <text class="song-subtitle">{{ $item.subtitle }}</text>
+          </div>
+        </list-item>
+      </list>
+
+      <scroll class="headset-scroll" scroll-y="true" if="{{headsetUnavailable}}">
+        <text class="headset-text">耳机功能还没准备好。用手机上的 BandMusic App 点「一键安装到手环」，装好后回到本页即可直接扫描连接耳机。</text>
+        <text class="headset-step">1. 手机打开 BandMusic，点「一键安装到手环」</text>
+        <text class="headset-step">2. 按手机提示在手环上点按确认（重启手环后需再点一次运行）</text>
+        <text class="headset-step">3. 回到本页，耳机进配对模式，点「搜索耳机」并点按连接</text>
       </scroll>
     </div>
 
@@ -102,10 +116,12 @@
 import prompt from '@system.prompt'
 import * as player from '../../utils/player.js'
 import * as transfer from '../../utils/transfer.js'
+import * as headset from '../../utils/headset.js'
 import { loadIndex, deleteSong, usedBytes, formatBytes, formatTime } from '../../utils/library.js'
 
 var unsubPlayer = null
 var unsubTransfer = null
+var unsubHeadset = null
 var suppressPlayUntil = 0
 var lastToastError = ''
 var lastReceivingPercent = -1
@@ -136,6 +152,14 @@ export default {
     receivingTitle: '',
     receivingPercent: 0,
     receivingWidth: 0,
+    headsetAvailable: false,
+    headsetUnavailable: true,
+    headsetConnected: false,
+    headsetHasLast: false,
+    headsetShowDevices: false,
+    headsetDevices: [],
+    headsetStatusText: '未检测到蓝牙音频模块',
+    headsetScanLabel: '搜索耳机',
     confirmVisible: false,
     confirmTitle: '',
     confirmIndex: -1
@@ -145,10 +169,14 @@ export default {
     var self = this
     player.init()
     transfer.init()
+    headset.init()
     if (unsubPlayer) unsubPlayer()
     if (unsubTransfer) unsubTransfer()
+    if (unsubHeadset) unsubHeadset()
     unsubPlayer = player.subscribe(function (kind) { self.syncPlayer(kind) })
     unsubTransfer = transfer.subscribe(function (kind) { self.syncTransfer(kind) })
+    unsubHeadset = headset.subscribe(function () { self.syncHeadset() })
+    this.syncHeadset()
     this.syncPlayer('songs')
     this.syncTransfer('connection')
     this.refreshLibrary()
@@ -159,6 +187,7 @@ export default {
     // up any library changes that happened while in the background.
     player.init()
     transfer.init()
+    headset.refresh()
     player.syncFromSystem()
     this.syncTransfer('receiving')
     this.refreshLibrary()
@@ -167,6 +196,7 @@ export default {
   onDestroy() {
     if (unsubPlayer) { unsubPlayer(); unsubPlayer = null }
     if (unsubTransfer) { unsubTransfer(); unsubTransfer = null }
+    if (unsubHeadset) { unsubHeadset(); unsubHeadset = null }
     // Audio keeps playing in the background (manifest background feature).
   },
 
@@ -311,7 +341,53 @@ export default {
   openHeadset() {
     this.view = 'headset'
     this.updateViewFlags()
+    headset.refresh()
+    this.syncHeadset()
   },
+
+  syncHeadset() {
+    var state = headset.getState()
+    this.headsetAvailable = state.available
+    this.headsetUnavailable = !state.available
+    this.headsetConnected = state.status === 'connected'
+    this.headsetHasLast = state.available && !!state.lastName && !this.headsetConnected
+    this.headsetScanLabel = state.status === 'scanning' ? '停止搜索' : '搜索耳机'
+    var devices = []
+    for (var i = 0; i < state.devices.length; i++) {
+      var d = state.devices[i]
+      devices.push({
+        address: d.address,
+        name: d.name || d.address,
+        subtitle: (d.bonded ? '已配对 · ' : '') + d.address
+      })
+    }
+    this.headsetDevices = devices
+    this.headsetShowDevices = state.available && devices.length > 0
+    if (!state.available) this.headsetStatusText = '未检测到蓝牙音频模块'
+    else if (state.status === 'scanning') this.headsetStatusText = '正在搜索耳机…（请让耳机进入配对模式）'
+    else if (state.status === 'pairing') this.headsetStatusText = '正在配对…'
+    else if (state.status === 'connecting') this.headsetStatusText = '正在连接…'
+    else if (state.status === 'connected') this.headsetStatusText = '已连接：' + (state.connectedName || state.connectedAddress)
+    else if (state.status === 'error') this.headsetStatusText = '出错：' + (state.error || '连接失败')
+    else if (state.lastName) this.headsetStatusText = '未连接（上次：' + state.lastName + '）'
+    else this.headsetStatusText = '未连接'
+  },
+
+  onHeadsetScan() {
+    if (headset.getState().status === 'scanning') headset.stopScan()
+    else headset.startScan()
+    this.syncHeadset()
+  },
+
+  onHeadsetDeviceTap(index) {
+    var devices = headset.getState().devices
+    if (index < 0 || index >= devices.length) return
+    headset.connect(devices[index].address)
+    this.syncHeadset()
+  },
+
+  onHeadsetReconnect() { headset.reconnectLast(); this.syncHeadset() },
+  onHeadsetDisconnect() { headset.disconnect(); this.syncHeadset() },
 
   backToList() {
     this.view = 'list'
@@ -610,6 +686,25 @@ export default {
   color: #ffffff;
   margin-top: 6px;
   margin-bottom: 10px;
+}
+.headset-status {
+  font-size: 23px;
+  color: #7fd4ff;
+  margin-bottom: 12px;
+}
+.headset-actions {
+  flex-direction: row;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.headset-btn {
+  width: 150px;
+  margin-left: 0px;
+  margin-right: 10px;
+  margin-bottom: 10px;
+}
+.headset-list {
+  flex: 1;
 }
 .headset-scroll {
   flex: 1;

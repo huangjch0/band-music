@@ -16,3 +16,8 @@ release/
 *.apk
 # Xiaomi Wear SDK binary (licence unclear; download per phone/app/libs/README.md)
 phone/app/libs/*.aar
+
+# third-party native clones (AGPL, separate)
+native/
+phone/app/src/main/assets/install/*.bin
+phone/app/src/main/assets/install/*.rpk
